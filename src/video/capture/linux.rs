@@ -310,7 +310,12 @@ impl CaptureStream {
                 None => actual_resolution.width,
             });
 
-        if fps > 0 {
+        /* A CSI HDMI bridge is source-following.  VIDIOC_S_PARM is a
+         * request to a frame-rate-converting capture device and can make the
+         * vendor VIN wait for a rate the LT6911C never produces.  Keep the
+         * bridge at its detected wire rate and only apply S_PARM to ordinary
+         * configurable/UVC devices. */
+        if fps > 0 && !is_source_following {
             match set_fps(&fd, queue, fps) {
                 Ok(()) => {}
                 Err(ioctl::GParmError::IoctlError(err))
@@ -526,6 +531,40 @@ impl CaptureStream {
         Ok(dqbuf)
     }
 
+    /// A source-following CSI bridge has no useful frame queue to preserve
+    /// when the encoder falls behind.  Return the newest completed VIN buffer
+    /// and immediately recycle older completed buffers.  This keeps capture
+    /// latency bounded by one frame without changing UVC buffering semantics.
+    fn dequeue_latest_buffer(&mut self) -> std::result::Result<V4l2Buffer, CaptureReadError> {
+        let mut buffer = self.dequeue_buffer()?;
+        if self.bridge_kind != Some(CsiBridgeKind::Lt6911) {
+            return Ok(buffer);
+        }
+
+        /* Never drain an unbounded queue.  Some vendor vb2 implementations
+         * keep producing buffers while DQBUF is called, which could otherwise
+         * postpone returning to the encoder indefinitely.  One pass over the
+         * allocated queue is enough to select the newest completed frame. */
+        for _ in 1..self.mappings.len() {
+            let next = match ioctl::dqbuf(&self.fd, self.queue, MemoryType::Mmap) {
+                Ok(next) => next,
+                Err(error) if error.into_errno() == Errno::EAGAIN as i32 => break,
+                Err(error) => {
+                    let _ = self.queue_buffer(buffer.as_v4l2_buffer().index);
+                    return Err(CaptureReadError::Io(io::Error::other(format!(
+                        "latest frame dqbuf failed: {error}"
+                    ))));
+                }
+            };
+            if let Err(error) = self.queue_buffer(buffer.as_v4l2_buffer().index) {
+                let _ = self.queue_buffer(next.as_v4l2_buffer().index);
+                return Err(CaptureReadError::Io(io::Error::other(error.to_string())));
+            }
+            buffer = next;
+        }
+        Ok(buffer)
+    }
+
     /// Native HDMI NV12/BGR24 and single-planar USB UVC YUYV/NV12/RGB24/MJPEG.
     /// Actual EXPBUF/import support is probed separately; failure retains copy.
     #[cfg(feature = "rkmpp")]
@@ -682,12 +721,36 @@ impl CaptureStream {
         &mut self,
         dst: &mut Vec<u8>,
     ) -> std::result::Result<CaptureMeta, CaptureReadError> {
-        let dqbuf = self.dequeue_buffer()?;
+        let dqbuf = self.dequeue_latest_buffer()?;
         let index = dqbuf.as_v4l2_buffer().index as usize;
         let sequence = dqbuf.as_v4l2_buffer().sequence as u64;
 
+        /* Treat a malformed driver index/plane layout as a recoverable
+         * capture error.  Indexing the mmap table directly here used to turn a
+         * vendor buffer corruption into a Rust panic and terminate OneKVM. */
+        if index >= self.mappings.len() {
+            let _ = self.queue_buffer(dqbuf.as_v4l2_buffer().index);
+            return Err(CaptureReadError::Io(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("Invalid capture buffer index {}", index),
+            )));
+        }
+        if dqbuf.as_v4l2_buffer().flags & v4l2r::bindings::V4L2_BUF_FLAG_ERROR != 0 {
+            let _ = self.queue_buffer(dqbuf.as_v4l2_buffer().index);
+            return Err(CaptureReadError::Io(io::Error::from(
+                io::ErrorKind::WouldBlock,
+            )));
+        }
+
         let mut total = 0usize;
         for (plane_idx, plane) in dqbuf.planes_iter().enumerate() {
+            if plane_idx >= self.mappings[index].len() {
+                let _ = self.queue_buffer(dqbuf.as_v4l2_buffer().index);
+                return Err(CaptureReadError::Io(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("Invalid capture plane index {}", plane_idx),
+                )));
+            }
             let bytes_used = *plane.bytesused as usize;
             let data_offset = plane.data_offset.copied().unwrap_or(0) as usize;
             if bytes_used == 0 {
@@ -702,6 +765,13 @@ impl CaptureStream {
         dst.clear();
         dst.reserve(total);
         for (plane_idx, plane) in dqbuf.planes_iter().enumerate() {
+            if plane_idx >= self.mappings[index].len() {
+                let _ = self.queue_buffer(dqbuf.as_v4l2_buffer().index);
+                return Err(CaptureReadError::Io(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("Invalid capture plane index {}", plane_idx),
+                )));
+            }
             let bytes_used = *plane.bytesused as usize;
             let data_offset = plane.data_offset.copied().unwrap_or(0) as usize;
             if bytes_used == 0 {

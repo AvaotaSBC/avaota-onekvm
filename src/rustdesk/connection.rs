@@ -41,8 +41,10 @@ use sodiumoxide::crypto::secretbox;
 const DEFAULT_SCREEN_WIDTH: u32 = 1920;
 const DEFAULT_SCREEN_HEIGHT: u32 = 1080;
 
-/// Default mouse event throttle interval (16ms ≈ 60Hz)
-const DEFAULT_MOUSE_THROTTLE_MS: u64 = 16;
+/// Default mouse event throttle interval (8ms, matching a 125Hz HID poll).
+/// Motion is coalesced between ticks so this lowers input age without
+/// overflowing the USB HID endpoint.
+const DEFAULT_MOUSE_THROTTLE_MS: u64 = 8;
 /// Bound accumulated relative input so one flush cannot create an excessive HID burst.
 const MAX_PENDING_RELATIVE_DELTA: i64 = 4096;
 

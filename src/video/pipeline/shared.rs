@@ -154,6 +154,7 @@ use crate::video::capture::{BridgeContext, CaptureReadError, CaptureStream};
 use crate::video::codec::registry::{EncoderBackend, VideoEncoderType};
 use crate::video::codec::MjpegToNv12Decoder;
 use crate::video::codec::{h264_bitstream, h265_bitstream};
+use crate::video::device::bridge::CsiBridgeKind;
 use crate::video::device::parse_bridge_kind;
 use crate::video::device::VideoControlMode;
 use crate::video::format::{PixelFormat, Resolution};
@@ -164,6 +165,18 @@ use crate::video::signal::SignalStatus;
 
 const MIN_CAPTURE_FRAME_SIZE: usize = 128;
 const OUTPUT_BACKPRESSURE_GRACE_NS: u64 = 10_000_000;
+
+/* LT6911C's detector deliberately waits 120 ms after STREAMOFF before it
+ * touches the host-I2C window again. Keep the restart delay just above that
+ * guard so a mode change can be renegotiated without the one-second delay
+ * needed by slower bridge drivers. */
+fn source_following_restart_delay(bridge: &BridgeContext) -> Duration {
+    if bridge.kind == Some(CsiBridgeKind::Lt6911) {
+        Duration::from_millis(180)
+    } else {
+        Duration::from_secs(1)
+    }
+}
 
 fn sustained_output_backpressure(started_ns: u64, now_ns: u64) -> bool {
     started_ns != 0 && now_ns.saturating_sub(started_ns - 1) >= OUTPUT_BACKPRESSURE_GRACE_NS
@@ -1650,7 +1663,7 @@ impl SharedVideoPipeline {
                             if recovery_policy.control_mode() == VideoControlMode::SourceFollowing
                                 && bridge_ctx.has_subdev()
                             {
-                                std::thread::sleep(Duration::from_secs(1));
+                                std::thread::sleep(source_following_restart_delay(&bridge_ctx));
                             }
                             continue;
                         }
@@ -1670,7 +1683,7 @@ impl SharedVideoPipeline {
                                     ));
                                     stream = None;
                                     if bridge_ctx.has_subdev() {
-                                        std::thread::sleep(Duration::from_secs(1));
+                                        std::thread::sleep(source_following_restart_delay(&bridge_ctx));
                                     }
                                     continue;
                                 }
@@ -2364,7 +2377,25 @@ impl Drop for SharedVideoPipeline {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::video::capture::BridgeContext;
     use crate::video::codec::BitratePreset;
+
+    #[test]
+    fn lt6911_reopens_after_kernel_guard_without_one_second_penalty() {
+        let lt = BridgeContext::from_parts(
+            Some("/dev/v4l-subdev0".into()),
+            Some(CsiBridgeKind::Lt6911),
+        );
+        let other = BridgeContext::from_parts(
+            Some("/dev/v4l-subdev1".into()),
+            Some(CsiBridgeKind::Rk628),
+        );
+        assert_eq!(
+            source_following_restart_delay(&lt),
+            Duration::from_millis(180)
+        );
+        assert_eq!(source_following_restart_delay(&other), Duration::from_secs(1));
+    }
 
     #[test]
     fn sixty_hz_capture_produces_thirty_fps_without_drift() {
