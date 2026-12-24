@@ -546,13 +546,16 @@ impl CaptureStream {
          * postpone returning to the encoder indefinitely.  One pass over the
          * allocated queue is enough to select the newest completed frame. */
         for _ in 1..self.mappings.len() {
-            let next = match ioctl::dqbuf(&self.fd, self.queue, MemoryType::Mmap) {
+            let next: V4l2Buffer = match ioctl::dqbuf(&self.fd, self.queue, MemoryType::Mmap) {
                 Ok(next) => next,
-                Err(error) if error.into_errno() == Errno::EAGAIN as i32 => break,
                 Err(error) => {
+                    let message = error.to_string();
+                    if error.into_errno() == Errno::EAGAIN as i32 {
+                        break;
+                    }
                     let _ = self.queue_buffer(buffer.as_v4l2_buffer().index);
                     return Err(CaptureReadError::Io(io::Error::other(format!(
-                        "latest frame dqbuf failed: {error}"
+                        "latest frame dqbuf failed: {message}"
                     ))));
                 }
             };

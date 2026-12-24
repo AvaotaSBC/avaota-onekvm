@@ -1079,27 +1079,12 @@ pub fn bgr24_to_nv12(src: &[u8], dst: &mut [u8], width: i32, height: i32) -> Res
         return Err(YuvError::BufferTooSmall);
     }
 
-    #[cfg(windows)]
-    {
-        let mut i420_buffer = vec![0u8; i420_size(w, h)];
-        bgr24_to_i420(src, &mut i420_buffer, width, height)?;
-        return i420_to_nv12(&i420_buffer, dst, width, height);
-    }
-
-    #[cfg(not(windows))]
-    {
-        let y_size = w * h;
-        call_yuv!(RGB24ToNV12(
-            src.as_ptr(),
-            width * 3,
-            dst.as_mut_ptr(),
-            width,
-            dst[y_size..].as_mut_ptr(),
-            width,
-            width,
-            height,
-        ))
-    }
+    /* RGB24ToNV12 is not exported by older distro libyuv builds.  Keep the
+     * conversion ABI-compatible across the desktop and target toolchains by
+     * using the two primitives that are present in all supported releases. */
+    let mut i420_buffer = vec![0u8; i420_size(w, h)];
+    bgr24_to_i420(src, &mut i420_buffer, width, height)?;
+    i420_to_nv12(&i420_buffer, dst, width, height)
 }
 
 /// Read MJPEG dimensions without decoding the frame.
