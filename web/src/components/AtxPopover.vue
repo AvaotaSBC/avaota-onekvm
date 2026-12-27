@@ -7,6 +7,7 @@ import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs'
 import { Power, RotateCcw, CircleDot, Wifi, Send, HardDrive } from 'lucide-vue-next'
+import SystemDeviceControls from '@/components/SystemDeviceControls.vue'
 import { atxApi } from '@/api'
 import { atxConfigApi } from '@/api/config'
 
@@ -346,5 +347,6 @@ watch(showAtxControls, (enabled) => {
         </div>
       </TabsContent>
     </Tabs>
+    <SystemDeviceControls compact />
   </div>
 </template>

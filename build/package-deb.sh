@@ -134,8 +134,16 @@ exit 0
 EOF
     chmod 755 "$PKG_DIR/DEBIAN/prerm"
 
-    # Create control file
-    BASE_DEPS="libc6 (>= 2.36), libgcc-s1, libstdc++6, libasound2t64 (>= 1.1) | libasound2 (>= 1.1), libdrm2 (>= 2.4), libudev1"
+    # Native Sun55i builds may use a newer libc than the cross-build image.
+    local min_glibc=2.36 required_glibc
+    if [ "$PACKAGE_NAME" = "one-kvm-sun55i" ]; then
+        required_glibc=$(LC_ALL=C readelf -W --version-info "$BINARY_PATH" |
+            grep -oE 'GLIBC_[0-9]+(\.[0-9]+)+' | cut -d_ -f2 | sort -V | tail -1)
+        if [ -n "$required_glibc" ] && dpkg --compare-versions "$required_glibc" gt "$min_glibc"; then
+            min_glibc="$required_glibc"
+        fi
+    fi
+    BASE_DEPS="libc6 (>= $min_glibc), libgcc-s1, libstdc++6, libasound2t64 (>= 1.1) | libasound2 (>= 1.1), libdrm2 (>= 2.4), libudev1"
     # libmfx.so.1 is provided by libmfx1; libmfx-gen has a different SONAME.
     AMD64_DEPS="libva2 (>= 2.0), libva-drm2 (>= 2.10), libva-x11-2 (>= 2.10), libmfx1 (>= 21.1), libx11-6 (>= 1.6), libxcb1 (>= 1.14), i965-va-driver-shaders (>= 2.4), intel-media-va-driver-non-free (>= 21.1)"
     DEPS="$BASE_DEPS"
@@ -163,11 +171,10 @@ Recommends: bluez
 Maintainer: SilentWind <admin@mofeng.run>
 Description: A open and lightweight IP-KVM solution
  Enables BIOS-level remote management of servers and workstations.
- Built on Debian 12, compatible with Debian 12+, Ubuntu 24.04+.
 EOF
 
     # Build deb directly on host
-    dpkg-deb --build "$PKG_DIR" "$DEB_PATH"
+    dpkg-deb --root-owner-group --build "$PKG_DIR" "$DEB_PATH"
 
     rm -rf "$PKG_DIR"
     echo "Created: $DEB_PATH"

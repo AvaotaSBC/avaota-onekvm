@@ -312,6 +312,8 @@ use hwcodec::ffmpeg_hw::last_error_message as ffmpeg_hw_last_error;
 /// Encoded video frame for distribution
 #[derive(Debug, Clone)]
 pub struct EncodedVideoFrame {
+    /// Matches the actual encoder VUI, including after a fallback or reopen.
+    pub full_range_bt601: bool,
     /// Encoded data (Annex B for H264/H265, raw for VP8/VP9)
     pub data: Bytes,
     /// Presentation timestamp in milliseconds
@@ -392,6 +394,8 @@ pub struct SharedVideoPipelineConfig {
     pub output_resolution: Option<Resolution>,
     /// Input pixel format
     pub input_format: PixelFormat,
+    /// Negotiated VIN JPEG-range BT.601 NV12.
+    pub full_range_bt601: bool,
     /// Output codec type
     pub output_codec: VideoEncoderType,
     /// Bitrate preset (replaces raw bitrate_kbps)
@@ -409,6 +413,7 @@ impl Default for SharedVideoPipelineConfig {
             resolution: Resolution::HD720,
             output_resolution: None,
             input_format: PixelFormat::Yuyv,
+            full_range_bt601: false,
             output_codec: VideoEncoderType::H264,
             bitrate_preset: crate::video::codec::BitratePreset::Balanced,
             fps: 30,
@@ -418,12 +423,39 @@ impl Default for SharedVideoPipelineConfig {
 }
 
 impl SharedVideoPipelineConfig {
+    pub(super) fn cedar_codec(&self) -> crate::video::codec::cedar::CedarCodec {
+        use crate::video::codec::cedar::CedarCodec;
+
+        match self.output_codec {
+            VideoEncoderType::H265 => CedarCodec::H265,
+            VideoEncoderType::H264 if self.full_range_bt601 && self.input_format == PixelFormat::Nv12 => {
+                CedarCodec::H264FullRangeBt601
+            }
+            _ => CedarCodec::H264,
+        }
+    }
+
     /// Use the source rate when it is lower than the requested output rate.
     fn align_source_fps(&mut self, source_fps: Option<f64>) {
         if self.control_mode == VideoControlMode::SourceFollowing {
             if let Some(fps) = source_fps {
                 self.fps = self.fps.min(fps.round().clamp(1.0, 120.0) as u32);
             }
+        }
+    }
+
+    // VIN follows LT6911 timings. The last negotiated rate in the streamer
+    // may belong to a slower source mode (e.g. UHD30 -> 1080p60). It is
+    // not a user cap. Keep the existing cap for configurable and other inputs.
+    fn align_capture_fps(&mut self, bridge: &BridgeContext, fps: Option<f64>) {
+        if self.control_mode == VideoControlMode::SourceFollowing
+            && bridge.kind == Some(CsiBridgeKind::Lt6911)
+        {
+            if let Some(rate) = fps.filter(|f| f.is_finite() && *f > 0.0) {
+                self.fps = rate.round().clamp(1.0, 120.0) as u32;
+            }
+        } else {
+            self.align_source_fps(fps);
         }
     }
 
@@ -739,6 +771,23 @@ impl SharedVideoPipeline {
             .iter()
             .filter(|subscriber| !subscriber.sender.is_closed())
             .count()
+    }
+
+    // Recheck the grace-period decision while excluding new registrations.
+    // Either a receiver was registered first and keeps capture alive, or the
+    // next subscriber observes Stopping and must wait for device release.
+    pub(crate) fn stop_if_idle(&self) -> bool {
+        let subscribers = self.subscribers.read();
+        if subscribers.iter().any(|s| !s.sender.is_closed()) {
+            return false;
+        }
+        self.stop();
+        true
+    }
+
+    pub(crate) fn subscribe_running(&self) -> Option<EncodedVideoFrameReceiver> {
+        let receiver = self.subscribe();
+        self.running_flag.load(Ordering::Acquire).then_some(receiver)
     }
 
     /// Request encoder to produce a keyframe on next encode
@@ -1140,10 +1189,20 @@ impl SharedVideoPipeline {
         }
 
         // Pre-open for DV negotiation; align encoder to probed size.
-        let bridge_ctx_probe = BridgeContext::from_parts(
+        #[allow(unused_mut)]
+        let mut bridge_ctx_probe = BridgeContext::from_parts(
             subdev_path.clone(),
             parse_bridge_kind(bridge_kind.as_deref()),
         );
+        #[cfg(all(target_os = "linux", feature = "rkmpp"))]
+        if config.output_resolution.is_some()
+            && config.output_codec == VideoEncoderType::H264
+            && bridge_ctx_probe.kind == Some(CsiBridgeKind::Lt6911)
+            && dmabuf::eligible(&config)
+            && dmabuf::selected_backend(&config) == Some(EncoderBackend::Cedar)
+        {
+            bridge_ctx_probe.vipp_output = config.output_resolution;
+        }
         #[allow(unused_mut)]
         let mut preopened: Option<CaptureStream> = match open_capture_stream(
             &device_path,
@@ -1152,16 +1211,23 @@ impl SharedVideoPipeline {
             config.fps,
             buffer_count.max(1),
             Duration::from_secs(2),
-            bridge_ctx_probe,
+            bridge_ctx_probe.clone(),
             config.control_mode,
         ) {
             Ok(s) => {
+                #[cfg(target_os = "linux")]
+                let negotiated_res = s.source_resolution;
+                #[cfg(not(target_os = "linux"))]
                 let negotiated_res = s.resolution();
                 let negotiated_fmt = s.format();
                 let previous = (config.resolution, config.input_format, config.fps);
-                config.align_source_fps(s.source_fps());
+                config.align_capture_fps(&bridge_ctx_probe, s.source_fps());
                 config.resolution = negotiated_res;
                 config.input_format = negotiated_fmt;
+                #[cfg(target_os = "linux")]
+                {
+                    config.full_range_bt601 = s.full_range_bt601;
+                }
                 if previous != (config.resolution, config.input_format, config.fps) {
                     info!(
                             "Negotiated capture {}x{} {:?} @ {} fps (configured {}x{} {:?} @ {} fps) — aligning encoder to source",
@@ -1198,20 +1264,33 @@ impl SharedVideoPipeline {
 
         #[cfg(all(target_os = "linux", feature = "rkmpp"))]
         if dmabuf::eligible(&config) {
+            // During an LT6911 hotplug or STREAMOFF guard the first probe
+            // can miss lock. Defer encoder creation to the same DMA worker
+            // that handles later reopens so colour, fps and scaling all come
+            // from the negotiated stream, including on the first frame.
+            if preopened.is_none()
+                && bridge_ctx_probe.kind == Some(CsiBridgeKind::Lt6911)
+                && config.control_mode == VideoControlMode::SourceFollowing
+            {
+                return dmabuf::start(
+                    self.clone(),
+                    None,
+                    config,
+                    device_path,
+                    buffer_count,
+                    bridge_ctx_probe,
+                );
+            }
             if let Some(stream) = preopened.as_ref().filter(|s| s.supports_rkmpp_dmabuf()) {
                 match dmabuf::prepare(stream, &config) {
                     Ok(encoder) => {
                         return dmabuf::start(
                             self.clone(),
-                            preopened.take().expect("preopened DMA capture"),
-                            encoder,
+                            Some((encoder, preopened.take().expect("preopened DMA capture"))),
                             config,
                             device_path,
                             buffer_count,
-                            BridgeContext::from_parts(
-                                subdev_path,
-                                parse_bridge_kind(bridge_kind.as_deref()),
-                            ),
+                            bridge_ctx_probe,
                         );
                     }
                     Err(error) => warn!(
@@ -1219,6 +1298,21 @@ impl SharedVideoPipeline {
                         error
                     ),
                 }
+            }
+            if preopened.as_ref().is_some_and(|s| s.source_resolution != s.resolution()) {
+                // A scaled buffer must never reach the native-size copy pipeline.
+                // Release VIN before retrying without the scaler.
+                drop(preopened.take());
+                bridge_ctx_probe.vipp_output = None;
+                tokio::time::sleep(source_following_restart_delay(&bridge_ctx_probe)).await;
+                return dmabuf::start(
+                    self.clone(),
+                    None,
+                    config,
+                    device_path,
+                    buffer_count,
+                    bridge_ctx_probe,
+                );
             }
         }
 
@@ -1494,12 +1588,11 @@ impl SharedVideoPipeline {
                         }
 
                         if let Some(since) = no_subscribers_since {
-                            if since.elapsed() >= grace_period {
+                            if since.elapsed() >= grace_period && pipeline.stop_if_idle() {
                                 info!(
                                     "No subscribers for {}s, auto-stopping video pipeline",
                                     grace_period.as_secs()
                                 );
-                                pipeline.running_flag.store(false, Ordering::Release);
                                 break;
                             }
                         }
@@ -1659,6 +1752,10 @@ impl SharedVideoPipeline {
                                 ));
                             }
                             consecutive_timeouts = 0;
+                            // `owned` came from the capture pool and was not
+                            // moved into a frame. Recycle it before reopening
+                            // the source so mode changes do not grow the heap.
+                            buffer_pool.put(owned);
                             stream = None;
                             if recovery_policy.control_mode() == VideoControlMode::SourceFollowing
                                 && bridge_ctx.has_subdev()
@@ -1669,6 +1766,7 @@ impl SharedVideoPipeline {
                         }
                         Err(CaptureReadError::Io(e)) => {
                             if e.kind() == std::io::ErrorKind::WouldBlock {
+                                buffer_pool.put(owned);
                                 continue;
                             }
                             if e.kind() == std::io::ErrorKind::TimedOut {
@@ -1681,6 +1779,7 @@ impl SharedVideoPipeline {
                                         SignalStatus::NoSignal,
                                         Some(delay.as_millis() as u64),
                                     ));
+                                    buffer_pool.put(owned);
                                     stream = None;
                                     if bridge_ctx.has_subdev() {
                                         std::thread::sleep(source_following_restart_delay(&bridge_ctx));
@@ -1703,6 +1802,7 @@ impl SharedVideoPipeline {
                                         SignalStatus::UvcCaptureStall,
                                         Some(Duration::from_secs(2).as_millis() as u64),
                                     ));
+                                    buffer_pool.put(owned);
                                     stream = None;
                                     continue;
                                 }
@@ -1713,6 +1813,7 @@ impl SharedVideoPipeline {
                                         consecutive_timeouts
                                     );
                                 }
+                                buffer_pool.put(owned);
                             } else {
                                 consecutive_timeouts = 0;
                                 // EIO (5) / EPIPE (32) / EPROTO (71) in next_into generally
@@ -1738,6 +1839,7 @@ impl SharedVideoPipeline {
                                                 e
                                             );
                                         }
+                                        buffer_pool.put(owned);
                                         stream = None;
                                         continue;
                                     }
@@ -1745,6 +1847,7 @@ impl SharedVideoPipeline {
                                         error!("Capture device lost: {}", e);
                                         pipeline.mark_device_lost(e.to_string());
                                         pipeline.running_flag.store(false, Ordering::Release);
+                                        buffer_pool.put(owned);
                                         break;
                                     }
                                     CaptureIoErrorKind::Other => {}
@@ -1765,6 +1868,7 @@ impl SharedVideoPipeline {
                                     let counter = suppressed_capture_errors.entry(key).or_insert(0);
                                     *counter = counter.saturating_add(1);
                                 }
+                                buffer_pool.put(owned);
                             }
                             continue;
                         }
@@ -1772,6 +1876,7 @@ impl SharedVideoPipeline {
 
                     let frame_size = meta.bytes_used;
                     if frame_size < MIN_CAPTURE_FRAME_SIZE {
+                        buffer_pool.put(owned);
                         continue;
                     }
 
@@ -1965,6 +2070,7 @@ impl SharedVideoPipeline {
                     self.inspect_and_parameterize_packet(codec, Bytes::from(data), is_keyframe);
                 let sequence = self.sequence.fetch_add(1, Ordering::Relaxed) + 1;
                 return Ok(vec![EncodedVideoFrame {
+                    full_range_bt601: false,
                     data,
                     pts_ms,
                     is_keyframe,
@@ -2057,6 +2163,7 @@ impl SharedVideoPipeline {
                         self.inspect_and_parameterize_packet(codec, encoded.data, encoded.key == 1);
                     let sequence = self.sequence.fetch_add(1, Ordering::Relaxed) + 1;
                     encoded_frames.push(EncodedVideoFrame {
+                        full_range_bt601: encoder.full_range_bt601(),
                         data,
                         pts_ms: encoded.pts,
                         is_keyframe,
@@ -2459,6 +2566,29 @@ mod tests {
     }
 
     #[test]
+    fn lt6911_relock_recovers_full_rate_after_uhd() {
+        let bridge = BridgeContext::from_parts(None, Some(CsiBridgeKind::Lt6911));
+        let mut cfg = SharedVideoPipelineConfig {
+            control_mode: VideoControlMode::SourceFollowing,
+            fps: 60,
+            ..Default::default()
+        };
+        for (rate, expected) in [(29.97, 30), (23.976, 24), (59.94, 60), (50.0, 50)] {
+            cfg.align_capture_fps(&bridge, Some(rate));
+            assert_eq!(cfg.fps, expected);
+        }
+        cfg.align_capture_fps(&bridge, None);
+        cfg.align_capture_fps(&bridge, Some(f64::NAN));
+        assert_eq!(cfg.fps, 50);
+        let other = BridgeContext::from_parts(None, Some(CsiBridgeKind::Tc358743));
+        cfg.align_capture_fps(&other, Some(60.0));
+        assert_eq!(cfg.fps, 50);
+        cfg.control_mode = VideoControlMode::Configurable;
+        cfg.align_capture_fps(&bridge, Some(30.0));
+        assert_eq!(cfg.fps, 50);
+    }
+
+    #[test]
     fn configurable_capture_keeps_requested_fps() {
         let mut config = SharedVideoPipelineConfig::default();
         config.align_source_fps(Some(60.0));
@@ -2767,6 +2897,7 @@ mod tests {
         ))
         .unwrap();
         let bootstrap = Arc::new(EncodedVideoFrame {
+            full_range_bt601: false,
             data: Bytes::from_static(&[
                 0, 0, 0, 1, 0x67, 0x42, 0x40, 0x1f, 0, 0, 0, 1, 0x68, 0xce, 0, 0, 0, 1, 0x65, 0x88,
             ]),
@@ -2795,6 +2926,7 @@ mod tests {
 
     fn delivery_test_frame(sequence: u64, is_keyframe: bool) -> Arc<EncodedVideoFrame> {
         Arc::new(EncodedVideoFrame {
+            full_range_bt601: false,
             data: Bytes::from_static(&[0, 0, 0, 1, 0x41, 0xc0]),
             pts_ms: sequence as i64 * 33,
             is_keyframe,
@@ -3007,6 +3139,22 @@ mod tests {
         pipeline.stop();
         assert!(receiver.recv_timeout(Duration::from_secs(2)).unwrap());
         worker.join().unwrap();
+    }
+
+    #[test]
+    fn idle_stop_and_registration_cannot_both_succeed() {
+        let pipeline = delivery_test_pipeline();
+        let _ = pipeline.running.send(true);
+        pipeline.running_flag.store(true, Ordering::Release);
+        assert_eq!(pipeline.subscriber_count(), 0);
+        let receiver = pipeline.subscribe_running().unwrap();
+        assert!(!pipeline.stop_if_idle());
+        assert_eq!(pipeline.lifecycle(), PipelineLifecycle::Running);
+        drop(receiver);
+        assert!(pipeline.stop_if_idle());
+        assert_eq!(pipeline.lifecycle(), PipelineLifecycle::Stopping);
+        assert!(pipeline.subscribe_running().is_none());
+        assert_eq!(pipeline.subscriber_count(), 0);
     }
 
     #[test]

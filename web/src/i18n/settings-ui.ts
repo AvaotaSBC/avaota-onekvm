@@ -4,6 +4,7 @@ export const settingsUiZh = {
   deviceControlsHelp: '管理运行 One-KVM 的设备',
   reboot: '重启',
   poweroff: '关机',
+  poweroffKvm: '关闭 One-KVM 设备',
   rebootConfirm: '确认重启设备？',
   poweroffConfirm: '确认关闭设备？',
   rebootDescription: '将重启运行 One-KVM 的设备，当前连接会中断。启动完成后可重新连接。',
@@ -63,6 +64,7 @@ export const settingsUiEn = {
   deviceControlsHelp: 'Manage the device running One-KVM',
   reboot: 'Restart',
   poweroff: 'Shut down',
+  poweroffKvm: 'Shut down One-KVM device',
   rebootConfirm: 'Restart this device?',
   poweroffConfirm: 'Shut down this device?',
   rebootDescription:

@@ -2910,6 +2910,7 @@ dependencies = [
  "hwcodec",
  "libc",
  "libyuv",
+ "memchr",
  "mime_guess",
  "nix 0.31.3",
  "one-kvm-bluetooth-hid",

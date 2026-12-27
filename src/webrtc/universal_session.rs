@@ -23,7 +23,7 @@ use webrtc::peer_connection::RTCPeerConnection;
 use webrtc::rtcp::payload_feedbacks::full_intra_request::FullIntraRequest;
 use webrtc::rtcp::payload_feedbacks::picture_loss_indication::PictureLossIndication;
 use webrtc::rtp_transceiver::rtp_codec::{
-    RTCRtpCodecCapability, RTCRtpCodecParameters, RTPCodecType,
+    RTCRtpCodecCapability, RTCRtpCodecParameters, RTCRtpHeaderExtensionCapability, RTPCodecType,
 };
 use webrtc::rtp_transceiver::RTCPFeedback;
 
@@ -225,6 +225,21 @@ impl UniversalSession {
         media_engine
             .register_default_codecs()
             .map_err(|e| AppError::VideoError(format!("Failed to register codecs: {}", e)))?;
+
+        if config.codec == VideoEncoderType::H264 {
+            for uri in [
+                super::video_track::interactive_playout().uri().into_owned(),
+                super::video_track::COLOR_SPACE_URI.to_owned(),
+            ] {
+                media_engine
+                    .register_header_extension(
+                        RTCRtpHeaderExtensionCapability { uri },
+                        RTPCodecType::Video,
+                        None,
+                    )
+                    .map_err(|e| AppError::VideoError(format!("Registering H.264 extension: {e}")))?;
+            }
+        }
 
         let mut registry = Registry::new();
         registry = register_default_interceptors(registry, &mut media_engine)
@@ -483,8 +498,9 @@ impl UniversalSession {
                     dc.on_message(Box::new(move |msg: DataChannelMessage| {
                         let hid = hid.clone();
 
-                        // webrtc-rs won't poll this future; spawn HID work for latency.
-                        tokio::spawn(async move {
+                        // webrtc-rs awaits each message handler. Keep enqueueing in
+                        // channel order; the HID worker performs the blocking I/O.
+                        Box::pin(async move {
                             if let Some(event) = parse_hid_message(&msg.data) {
                                 match event {
                                     HidChannelEvent::Keyboard(kb_event) => {
@@ -504,9 +520,7 @@ impl UniversalSession {
                                     }
                                 }
                             }
-                        });
-
-                        Box::pin(async {})
+                        })
                     }));
                 })
             }));
@@ -677,10 +691,11 @@ impl UniversalSession {
 
                         let send_start = Instant::now();
                         let send_result = video_track
-                            .write_frame_bytes_at(
+                            .write_frame_with_color(
                                 encoded_frame.data.clone(),
                                 encoded_frame.is_keyframe,
                                 Some(encoded_frame.pts_ms),
+                                encoded_frame.full_range_bt601,
                             )
                             .await;
                         send_time_us += send_start.elapsed().as_micros() as u64;

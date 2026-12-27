@@ -4,6 +4,13 @@ use crate::error::{AppError, Result};
 use bytes::Bytes;
 use std::os::fd::OwnedFd;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CedarCodec {
+    H264,
+    H264FullRangeBt601,
+    H265,
+}
+
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 mod imp {
     use super::*;
@@ -35,6 +42,42 @@ mod imp {
     type EncodeImported = unsafe extern "C" fn(
         *mut c_void, u32, i64, *mut u8, usize, *mut usize, *mut c_int,
     ) -> c_int;
+
+    // Small H.264 NALs can be sliced directly into the WebRTC retransmission
+    // cache. Sharing the encoder's worst-case allocation here pins megabytes
+    // per small packet. Keep one reusable scratch buffer per encoder, and
+    // hand off only the compressed bytes. Raw VIN DMA-BUFs stay zero-copy.
+    fn finish_packet(
+        output: &[u8],
+        result: c_int,
+        written: usize,
+        key: c_int,
+    ) -> Result<(Bytes, bool)> {
+        if result != 0 || written == 0 || written > output.len() {
+            return Err(AppError::VideoError(format!(
+                "Cedar encoding failed: status={result}, bytes={written}"
+            )));
+        }
+        Ok((Bytes::copy_from_slice(&output[..written]), key != 0))
+    }
+
+    #[test]
+    fn retained_packets_do_not_alias_the_encoder_scratch_buffer() {
+        let mut scratch = vec![0; 2 * 1024 * 1024];
+        scratch[..3].copy_from_slice(&[0x65, 1, 2]);
+        let (first, key) = finish_packet(&scratch, 0, 3, 1).unwrap();
+        assert!(key);
+        let cached = first.slice(1..);
+        drop(first);
+        scratch[..3].copy_from_slice(&[0x41, 3, 4]);
+        let (second, key) = finish_packet(&scratch, 0, 3, 0).unwrap();
+        assert!(!key);
+        assert_eq!(&cached[..], &[1, 2]);
+        assert_eq!(&second[..], &[0x41, 3, 4]);
+        assert!(finish_packet(&scratch, 0, 0, 0).is_err());
+        assert!(finish_packet(&scratch, -1, 3, 0).is_err());
+        assert!(finish_packet(&scratch, 0, scratch.len() + 1, 0).is_err());
+    }
 
     unsafe fn symbol<T: Copy>(library: *mut c_void, name: &[u8]) -> Option<T> {
         let address = dlsym(library, name.as_ptr().cast());
@@ -87,6 +130,7 @@ mod imp {
     }
 
     pub struct CedarH264 {
+        full_range_bt601: bool,
         library: *mut c_void,
         context: *mut c_void,
         close: Close,
@@ -100,6 +144,10 @@ mod imp {
     unsafe impl Send for CedarH264 {}
 
     impl CedarH264 {
+        pub fn full_range_bt601(&self) -> bool {
+            self.full_range_bt601
+        }
+
         pub fn new_jpeg(width: u32, height: u32, quality: u32) -> Result<Self> {
             unsafe {
                 let library = dlopen(LIBRARY.as_ptr().cast(), RTLD_NOW | RTLD_LOCAL);
@@ -125,8 +173,9 @@ mod imp {
                     dlclose(library);
                     return Err(AppError::VideoError("Cedar JPEG initialization failed".into()));
                 }
-                Ok(Self { library, context, close, encode, set_bitrate, force_keyframe,
-                    output: vec![0; width as usize * height as usize * 2 + 1024 * 1024] })
+                let capacity = width as usize * height as usize * 2 + 1024 * 1024;
+                Ok(Self { full_range_bt601: false, library, context, close, encode, set_bitrate, force_keyframe,
+                    output: vec![0; capacity] })
             }
         }
         pub fn new(width: u32, height: u32, fps: u32, bitrate_kbps: u32, gop: u32) -> Result<Self> {
@@ -134,10 +183,10 @@ mod imp {
         }
 
         pub fn new_scaled(width: u32, height: u32, output_width: u32, output_height: u32, fps: u32, bitrate_kbps: u32, gop: u32) -> Result<Self> {
-            Self::new_scaled_codec(false, width, height, output_width, output_height, fps, bitrate_kbps, gop)
+            Self::new_scaled_codec(CedarCodec::H264, width, height, output_width, output_height, fps, bitrate_kbps, gop)
         }
 
-        pub fn new_scaled_codec(hevc: bool, width: u32, height: u32, output_width: u32, output_height: u32, fps: u32, bitrate_kbps: u32, gop: u32) -> Result<Self> {
+        pub fn new_scaled_codec(codec: CedarCodec, width: u32, height: u32, output_width: u32, output_height: u32, fps: u32, bitrate_kbps: u32, gop: u32) -> Result<Self> {
             unsafe {
                 let library = dlopen(LIBRARY.as_ptr().cast(), RTLD_NOW | RTLD_LOCAL);
                 if library.is_null() {
@@ -145,7 +194,7 @@ mod imp {
                 }
                 let loaded = (|| {
                     let open = symbol::<Open>(library, b"avaota_cedar_h264_open\0")?;
-                    let open_scaled = symbol::<OpenScaled>(library, if hevc { b"avaota_cedar_h265_open_scaled\0" } else { b"avaota_cedar_h264_open_scaled\0" });
+                    let open_scaled = symbol::<OpenScaled>(library, if codec == CedarCodec::H265 { b"avaota_cedar_h265_open_scaled\0" } else { b"avaota_cedar_h264_open_scaled\0" });
                     let close = symbol::<Close>(library, b"avaota_cedar_h264_close\0")?;
                     let encode = symbol::<Encode>(library, b"avaota_cedar_h264_encode\0")?;
                     let set_bitrate =
@@ -160,11 +209,29 @@ mod imp {
                         "Cedar bridge API is incomplete".into(),
                     ));
                 };
-                let context = if !hevc && width == output_width && height == output_height {
+                // Optional symbol keeps older Cedar packages usable. Look it
+                // up only for captures reporting full-range BT.601 NV12.
+                let bt601 = if codec == CedarCodec::H264FullRangeBt601 {
+                    let opener = symbol::<OpenScaled>(library, b"avaota_cedar_h264_open_scaled_bt601\0");
+                    if opener.is_some() {
+                        tracing::info!("Cedar H.264 signalling full-range BT.601 NV12");
+                    } else {
+                        tracing::warn!("Cedar bridge lacks BT.601 support, using legacy H.264 VUI");
+                    }
+                    opener
+                } else {
+                    None
+                };
+                let context = if codec != CedarCodec::H265 && bt601.is_none()
+                    && width == output_width && height == output_height
+                {
                     open(width as c_int, height as c_int, fps as c_int,
                          bitrate_kbps.saturating_mul(1000) as c_int, gop as c_int)
                 } else {
-                    let open_scaled = open_scaled.ok_or_else(|| AppError::VideoError("Cedar bridge scaling is unavailable".into()))?;
+                    let Some(open_scaled) = bt601.or(open_scaled) else {
+                        dlclose(library);
+                        return Err(AppError::VideoError("Cedar bridge scaling is unavailable".into()));
+                    };
                     open_scaled(width as c_int, height as c_int,
                                 output_width as c_int, output_height as c_int,
                                 fps as c_int, bitrate_kbps.saturating_mul(1000) as c_int,
@@ -178,6 +245,7 @@ mod imp {
                 }
                 let capacity = width as usize * height as usize * 3 / 2 + 1024 * 1024;
                 Ok(Self {
+                    full_range_bt601: bt601.is_some(),
                     library,
                     context,
                     close,
@@ -190,6 +258,7 @@ mod imp {
         }
 
         pub fn encode(&mut self, data: &[u8], pts_ms: i64) -> Result<(Bytes, bool)> {
+            let output = &mut self.output;
             let mut written = 0;
             let mut key = 0;
             let result = unsafe {
@@ -198,18 +267,13 @@ mod imp {
                     data.as_ptr(),
                     data.len(),
                     pts_ms,
-                    self.output.as_mut_ptr(),
-                    self.output.len(),
+                    output.as_mut_ptr(),
+                    output.len(),
                     &mut written,
                     &mut key,
                 )
             };
-            if result != 0 || written == 0 || written > self.output.len() {
-                return Err(AppError::VideoError(format!(
-                    "Cedar H.264 encoding failed: {result}"
-                )));
-            }
-            Ok((Bytes::copy_from_slice(&self.output[..written]), key != 0))
+            finish_packet(output, result, written, key)
         }
 
         pub fn set_bitrate(&mut self, bitrate_kbps: u32) -> Result<()> {
@@ -247,8 +311,12 @@ mod imp {
     }
 
     impl CedarDma {
+        pub fn full_range_bt601(&self) -> bool {
+            self.encoder.full_range_bt601()
+        }
+
         pub fn new(
-            hevc: bool, width: u32, height: u32, output_width: u32, output_height: u32, stride: u32, fps: u32,
+            codec: CedarCodec, width: u32, height: u32, output_width: u32, output_height: u32, stride: u32, fps: u32,
             bitrate_kbps: u32, gop: u32, buffers: Vec<(OwnedFd, usize)>,
         ) -> Result<Self> {
             if stride != width || buffers.len() < 2 {
@@ -258,7 +326,7 @@ mod imp {
             if buffers.iter().any(|(_, size)| *size < minimum) {
                 return Err(AppError::VideoError("Cedar DMA buffer is too small".into()));
             }
-            let encoder = CedarH264::new_scaled_codec(hevc, width, height, output_width, output_height, fps, bitrate_kbps, gop)?;
+            let encoder = CedarH264::new_scaled_codec(codec, width, height, output_width, output_height, fps, bitrate_kbps, gop)?;
             let (import, unimport, encode_imported) = unsafe {
                 let library = encoder.library;
                 let version = symbol::<ApiVersion>(library, b"avaota_cedar_api_version\0")
@@ -294,21 +362,17 @@ mod imp {
             let address = self.imports.get(index).ok_or_else(||
                 AppError::VideoError("Invalid Cedar DMA buffer index".into()))?.1;
             if force_keyframe { self.encoder.request_keyframe(); }
+            let output = &mut self.encoder.output;
             let mut written = 0;
             let mut key = 0;
             let result = unsafe {
                 (self.encode_imported)(
                     self.encoder.context, address, pts_ms,
-                    self.encoder.output.as_mut_ptr(), self.encoder.output.len(),
+                    output.as_mut_ptr(), output.len(),
                     &mut written, &mut key,
                 )
             };
-            if result != 0 || written == 0 || written > self.encoder.output.len() {
-                return Err(AppError::VideoError(format!(
-                    "Cedar DMA encoding failed: {result}"
-                )));
-            }
-            Ok((Bytes::copy_from_slice(&self.encoder.output[..written]), key != 0))
+            finish_packet(output, result, written, key)
         }
 
         pub fn set_bitrate(&mut self, bitrate_kbps: u32) -> Result<()> {
@@ -341,7 +405,8 @@ mod imp {
     pub struct CedarH264;
     pub struct CedarDma;
     impl CedarDma {
-        pub fn new(_: bool, _: u32, _: u32, _: u32, _: u32, _: u32, _: u32, _: u32, _: Vec<(OwnedFd, usize)>) -> Result<Self> {
+        pub fn full_range_bt601(&self) -> bool { false }
+        pub fn new(_: CedarCodec, _: u32, _: u32, _: u32, _: u32, _: u32, _: u32, _: u32, _: Vec<(OwnedFd, usize)>) -> Result<Self> {
             Err(AppError::VideoError("Cedar DMA requires Linux arm64".into()))
         }
         pub fn encode(&mut self, _: usize, _: i64, _: bool) -> Result<(Bytes, bool)> {
@@ -352,6 +417,7 @@ mod imp {
         }
     }
     impl CedarH264 {
+        pub fn full_range_bt601(&self) -> bool { false }
         pub fn new(_: u32, _: u32, _: u32, _: u32, _: u32) -> Result<Self> {
             Err(AppError::VideoError("Cedar requires Linux arm64".into()))
         }
@@ -361,7 +427,7 @@ mod imp {
         pub fn new_scaled(_: u32, _: u32, _: u32, _: u32, _: u32, _: u32, _: u32) -> Result<Self> {
             Err(AppError::VideoError("Cedar requires Linux arm64".into()))
         }
-        pub fn new_scaled_codec(_: bool, _: u32, _: u32, _: u32, _: u32, _: u32, _: u32, _: u32) -> Result<Self> {
+        pub fn new_scaled_codec(_: CedarCodec, _: u32, _: u32, _: u32, _: u32, _: u32, _: u32, _: u32) -> Result<Self> {
             Err(AppError::VideoError("Cedar requires Linux arm64".into()))
         }
         pub fn encode(&mut self, _: &[u8], _: i64) -> Result<(Bytes, bool)> {

@@ -22,6 +22,38 @@ use crate::video::types::Resolution;
 
 const RTP_MTU: usize = 1200;
 
+// RFC 8285 preamble and padded playout-delay / colour-space elements.
+const H264_EXTENSION_OVERHEAD: usize = 16;
+pub(super) const COLOR_SPACE_URI: &str = "http://www.webrtc.org/experiments/rtp-hdrext/color-space";
+
+struct FullRangeBt601;
+
+impl webrtc::util::MarshalSize for FullRangeBt601 {
+    fn marshal_size(&self) -> usize {
+        4
+    }
+}
+
+impl webrtc::util::Marshal for FullRangeBt601 {
+    fn marshal_to(&self, buf: &mut [u8]) -> webrtc::util::Result<usize> {
+        let bytes = buf.get_mut(..4).ok_or(webrtc::util::Error::ErrBufferShort)?;
+        // Match Cedar's H.264 VUI. WebRTC packs full range in bits 4..5.
+        bytes.copy_from_slice(&[1, 1, 6, 2 << 4]);
+        Ok(4)
+    }
+}
+
+fn color_space() -> rtp::extension::HeaderExtension {
+    rtp::extension::HeaderExtension::Custom {
+        uri: COLOR_SPACE_URI.into(),
+        extension: Box::new(FullRangeBt601),
+    }
+}
+
+pub(super) fn interactive_playout() -> rtp::extension::HeaderExtension {
+    rtp::extension::HeaderExtension::PlayoutDelay(Default::default())
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum VideoCodec {
     H264,
@@ -290,12 +322,22 @@ impl UniversalVideoTrack {
         is_keyframe: bool,
         pts_ms: Option<i64>,
     ) -> Result<()> {
+        self.write_frame_with_color(data, is_keyframe, pts_ms, false).await
+    }
+
+    pub(super) async fn write_frame_with_color(
+        &self,
+        data: Bytes,
+        is_keyframe: bool,
+        pts_ms: Option<i64>,
+        full_range_bt601: bool,
+    ) -> Result<()> {
         if data.is_empty() {
             return Ok(());
         }
 
         match self.codec {
-            VideoCodec::H264 => self.write_h264_frame(data, pts_ms).await,
+            VideoCodec::H264 => self.write_h264_frame(data, pts_ms, full_range_bt601).await,
             VideoCodec::H265 => self.write_h265_frame(data, is_keyframe).await,
             VideoCodec::VP8 => self.write_vp8_frame(data, is_keyframe).await,
             VideoCodec::VP9 => self.write_vp9_frame(data, is_keyframe).await,
@@ -308,7 +350,12 @@ impl UniversalVideoTrack {
     }
 
     /// Keep the stack's H.264 STAP/FU payloader, with explicit RTP timestamps.
-    async fn write_h264_frame(&self, data: Bytes, pts_ms: Option<i64>) -> Result<()> {
+    async fn write_h264_frame(
+        &self,
+        data: Bytes,
+        pts_ms: Option<i64>,
+        full_range_bt601: bool,
+    ) -> Result<()> {
         let mut data = h264_bitstream::normalize_annex_b(data);
 
         let inspection = h264_bitstream::inspect_annex_b(data.as_ref());
@@ -343,7 +390,7 @@ impl UniversalVideoTrack {
         };
         let payloads = state
             .payloader
-            .payload(RTP_MTU - 12, &data)
+            .payload(RTP_MTU - 12 - H264_EXTENSION_OVERHEAD, &data)
             .map_err(|e| AppError::WebRtcError(format!("H264 packetization failed: {e}")))?;
         if payloads.is_empty() {
             return Ok(());
@@ -364,10 +411,20 @@ impl UniversalVideoTrack {
                 },
                 payload,
             };
-            track
-                .write_rtp(&packet)
-                .await
-                .map_err(|e| AppError::WebRtcError(format!("H264 RTP write failed: {e}")))?;
+            // The receiver reads playout delay on the first packet and
+            // colour space on the marker packet. A one-packet frame needs
+            // both. The track omits extensions the peer did not negotiate.
+            let result = match (index == 0, packet.header.marker && full_range_bt601) {
+                (true, true) => track
+                    .write_rtp_with_extensions(&packet, &[interactive_playout(), color_space()])
+                    .await,
+                (true, false) => track
+                    .write_rtp_with_extensions(&packet, &[interactive_playout()])
+                    .await,
+                (false, true) => track.write_rtp_with_extensions(&packet, &[color_space()]).await,
+                (false, false) => track.write_rtp(&packet).await,
+            };
+            result.map_err(|e| AppError::WebRtcError(format!("H264 RTP write failed: {e}")))?;
         }
         Ok(())
     }
@@ -500,6 +557,17 @@ impl UniversalVideoTrack {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn h264_interactive_extensions_match_web_rtc_layout() {
+        use webrtc::util::Marshal;
+        let delay = interactive_playout();
+        let color = color_space();
+        assert_eq!(delay.marshal().unwrap().as_ref(), &[0, 0, 0]);
+        assert_eq!(color.uri(), COLOR_SPACE_URI);
+        assert_eq!(color.marshal().unwrap().as_ref(), &[1, 1, 6, 0x20]);
+        assert!(FullRangeBt601.marshal_to(&mut [0; 3]).is_err());
+    }
 
     fn test_clock(timestamp: u32) -> H264RtpClock {
         H264RtpClock {

@@ -76,19 +76,17 @@ pub struct H264AccessUnit<'data> {
     pub is_idr: bool,
 }
 
-fn next_start_code(data: &[u8], mut offset: usize) -> Option<(usize, usize)> {
-    while offset + 3 <= data.len() {
-        if data[offset] == 0 && data[offset + 1] == 0 {
-            if data[offset + 2] == 1 {
-                return Some((offset, 3));
-            }
-            if offset + 4 <= data.len() && data[offset + 2] == 0 && data[offset + 3] == 1 {
-                return Some((offset, 4));
-            }
-        }
-        offset += 1;
+fn next_start_code(data: &[u8], offset: usize) -> Option<(usize, usize)> {
+    // Scan through large slices with memchr's vectorized substring search.
+    // Both Annex B prefixes end in 00 00 01. Never take a zero from the
+    // preceding prefix when two empty NAL units are adjacent.
+    let rest = data.get(offset..)?;
+    let pos = memchr::memmem::find(rest, &[0, 0, 1])?;
+    if pos > 0 && rest[pos - 1] == 0 {
+        Some((offset + pos - 1, 4))
+    } else {
+        Some((offset + pos, 3))
     }
-    None
 }
 
 pub fn inspect_annex_b(data: &[u8]) -> H264AccessUnit<'_> {
@@ -283,6 +281,21 @@ pub fn normalize_for_webrtc(data: &[u8]) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn start_codes_cross_vector_boundaries_without_swallowing_data() {
+        for n in 0..=128 {
+            let mut data = vec![0x77; n];
+            data.extend_from_slice(&[0, 0, 3, 1, 0, 0, 0, 0, 1, 0x67, 0, 0, 1, 0x68]);
+            assert_eq!(next_start_code(&data, 0), Some((n + 5, 4)));
+            assert_eq!(next_start_code(&data, n + 6), Some((n + 6, 3)));
+            assert_eq!(next_start_code(&data, n + 9), Some((n + 10, 3)));
+            assert_eq!(next_start_code(&data, n + 13), None);
+            let unit = inspect_annex_b(&data);
+            assert_eq!(unit.sps, Some(&data[n + 9..n + 10]));
+            assert_eq!(unit.pps, Some(&data[n + 13..]));
+        }
+    }
 
     #[test]
     fn inspects_parameter_sets_and_idr_in_one_pass() {

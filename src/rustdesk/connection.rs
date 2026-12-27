@@ -347,7 +347,11 @@ impl Connection {
         let (control_tx, control_rx) = mpsc::channel::<WriterCommand>(32);
         // Absorb short encoder/socket scheduling bursts without treating a
         // momentarily busy writer as a broken inter-frame sequence.
-        let (video_tx, video_rx) = mpsc::channel::<Bytes>(4);
+        // The video path is latest-frame oriented. Keep only a short bounded
+        // hand-off queue and let the writer discard frames that accumulated
+        // while the socket was busy. This prevents network jitter from
+        // turning into several frames of visible input latency.
+        let (video_tx, video_rx) = mpsc::channel::<Bytes>(2);
         let (audio_tx, audio_rx) = mpsc::channel::<Bytes>(8);
         let mut writer_task = tokio::spawn(run_connection_writer(
             writer, control_rx, video_rx, audio_rx,
@@ -1511,10 +1515,15 @@ async fn run_connection_writer(
                 }
             }
             frame = video_rx.recv() => {
-                match frame {
-                    Some(data) => (data, session_key.is_some()),
-                    None => continue,
+                let Some(mut data) = frame else { continue };
+                // A slow TCP write can leave several encoded frames queued.
+                // The newest complete frame is the only useful one for an
+                // interactive KVM display, so replace the selected frame with
+                // every newer item already waiting in the queue.
+                while let Ok(newer) = video_rx.try_recv() {
+                    data = newer;
                 }
+                (data, session_key.is_some())
             }
             frame = audio_rx.recv() => {
                 match frame {

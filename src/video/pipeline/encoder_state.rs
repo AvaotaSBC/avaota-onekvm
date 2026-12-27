@@ -33,6 +33,10 @@ pub(super) struct EncoderThreadState {
 }
 
 pub(super) trait VideoEncoderTrait: Send {
+    fn full_range_bt601(&self) -> bool {
+        false
+    }
+
     fn encode_raw(&mut self, data: &[u8], pts_ms: i64) -> Result<Vec<EncodedFrame>>;
     fn supports_owned_nv12_input(&self) -> bool {
         false
@@ -60,6 +64,10 @@ struct H264EncoderWrapper(H264Encoder);
 struct CedarEncoderWrapper(CedarH264);
 
 impl VideoEncoderTrait for CedarEncoderWrapper {
+    fn full_range_bt601(&self) -> bool {
+        self.0.full_range_bt601()
+    }
+
     fn encode_raw(&mut self, data: &[u8], pts_ms: i64) -> Result<Vec<EncodedFrame>> {
         let (data, key) = self.0.encode(data, pts_ms)?;
         Ok(vec![EncodedFrame {
@@ -131,7 +139,10 @@ fn create_h264_encoder(
     codec_name: &str,
 ) -> Result<Box<dyn VideoEncoderTrait + Send>> {
     if codec_name == "h264_cedar" {
-        let encoder = CedarH264::new(
+        let encoder = CedarH264::new_scaled_codec(
+            config.cedar_codec(),
+            config.resolution.width,
+            config.resolution.height,
             config.resolution.width,
             config.resolution.height,
             config.fps,

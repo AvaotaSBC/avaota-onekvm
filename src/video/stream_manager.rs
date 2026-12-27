@@ -37,6 +37,7 @@ use crate::events::{EventBus, SystemEvent, VideoDeviceInfo};
 use crate::hid::HidController;
 use crate::stream::MjpegStreamHandler;
 use crate::video::codec_constraints::StreamCodecConstraints;
+use crate::video::device::VideoControlMode;
 use crate::video::format::{PixelFormat, Resolution};
 use crate::video::streamer::{Streamer, StreamerState, StreamerStats};
 use crate::video::traits::VideoOutput;
@@ -327,6 +328,22 @@ impl VideoStreamManager {
     async fn sync_webrtc_capture_source(&self, reason: &str) {
         let (device_path, resolution, format, fps, jpeg_quality) =
             self.streamer.current_capture_config().await;
+        let device_info = self.streamer.current_device().await;
+        // The MJPEG streamer's saved size and rate can predate an HDMI switch.
+        // Even after idle release, applying that stale geometry can race a new
+        // offer and close its newly negotiated pipeline. Check the configured
+        // source, not the lifetime of its worker. Explicit changes still go
+        // through apply_video_config() and reopening still probes DV timings.
+        if let (Some(path), Some(device)) = (device_path.as_deref(), device_info.as_ref()) {
+            if device.path == path
+                && device.bridge_kind.as_deref() == Some("lt6911")
+                && device.control_mode == VideoControlMode::SourceFollowing
+                && self.webrtc_streamer.matches_capture_source(device, format).await
+            {
+                debug!("Keeping negotiated LT6911 timing {}", reason);
+                return;
+            }
+        }
         info!(
             "Syncing WebRTC capture source {}: {}x{} {:?} @ {}fps",
             reason, resolution.width, resolution.height, format, fps
@@ -335,7 +352,6 @@ impl VideoStreamManager {
             .update_video_config(resolution, format, fps)
             .await;
         if let Some(device_path) = device_path {
-            let device_info = self.streamer.current_device().await;
             self.webrtc_streamer
                 .set_capture_device(device_path, jpeg_quality, device_info)
                 .await;

@@ -27,6 +27,8 @@ pub trait VideoOutput: Send + Sync {
         jpeg_quality: u8,
         device_info: Option<VideoDeviceInfo>,
     );
+    /// Match the configured capture device and raw format across idle release.
+    async fn matches_capture_source(&self, device: &VideoDeviceInfo, format: PixelFormat) -> bool;
     async fn current_video_codec(&self) -> VideoCodecType;
     async fn is_hardware_encoding(&self) -> bool;
     async fn close_all_sessions(&self);

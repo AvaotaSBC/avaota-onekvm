@@ -175,7 +175,13 @@ const selectedFormat = ref<string>('')
 const selectedResolution = ref<string>('')
 const selectedOutputResolution = ref<string>('0x0')
 const selectedFps = ref<number | null>(30)
-const selectedBitratePreset = ref<'Speed' | 'Balanced' | 'Quality'>('Balanced')
+const selectedBitratePreset = computed(() => configStore.stream?.bitrate_preset.type)
+const bitrateMbps = computed(() => {
+  const preset = configStore.stream?.bitrate_preset
+  if (!preset) return null
+  if (preset.type === 'Custom') return preset.value / 1000
+  return { Speed: 1, Balanced: 4, Quality: 8 }[preset.type]
+})
 const isDirty = ref(false)
 
 const videoConfiguration = useVideoDeviceConfiguration({
@@ -443,23 +449,22 @@ function handleOutputResolutionChange(value: unknown) {
   isDirty.value = true
 }
 
-async function applyBitratePreset(preset: 'Speed' | 'Balanced' | 'Quality') {
-  if (applyingBitrate.value) return
+async function handleBitratePresetChange(preset: 'Speed' | 'Balanced' | 'Quality') {
+  if (props.videoMode === 'mjpeg' || applyingBitrate.value || configStore.streamLoading) return
   applyingBitrate.value = true
   try {
     const bitratePreset: BitratePreset = { type: preset }
-    await streamApi.setBitratePreset(bitratePreset)
+    const result = await streamApi.setBitratePreset(bitratePreset)
+    if (result.success) {
+      // Keep the saved profile visible across popover opens and page reloads.
+      // The live bitrate endpoint leaves capture and the WebRTC peer intact.
+      if (configStore.stream) configStore.stream.bitrate_preset = bitratePreset
+      else await configStore.refreshStream()
+    }
   } catch (e) {
     console.info('[VideoConfig] Failed to apply bitrate preset:', e)
   } finally {
     applyingBitrate.value = false
-  }
-}
-
-function handleBitratePresetChange(preset: 'Speed' | 'Balanced' | 'Quality') {
-  selectedBitratePreset.value = preset
-  if (props.videoMode !== 'mjpeg') {
-    applyBitratePreset(preset)
   }
 }
 
@@ -670,6 +675,7 @@ watch(
             <div class="flex items-center gap-1">
               <Label class="text-xs text-muted-foreground">{{ t('actionbar.bitratePreset') }}</Label>
               <HelpTooltip :content="t('help.videoBitratePreset')" icon-size="sm" />
+              <span v-if="bitrateMbps !== null" class="ml-auto text-xs tabular-nums text-muted-foreground">{{ bitrateMbps }} Mbps</span>
             </div>
             <div class="grid grid-cols-3 gap-1.5">
               <Button
@@ -679,7 +685,8 @@ watch(
                   'h-auto py-1.5 px-2 flex flex-col items-center gap-0.5',
                   selectedBitratePreset === 'Speed' && 'border-primary bg-primary/10'
                 ]"
-                :disabled="applyingBitrate"
+                :disabled="applyingBitrate || configStore.streamLoading"
+                :aria-pressed="selectedBitratePreset === 'Speed'"
                 @click="handleBitratePresetChange('Speed')"
               >
                 <Zap class="size-3.5" />
@@ -692,7 +699,8 @@ watch(
                   'h-auto py-1.5 px-2 flex flex-col items-center gap-0.5',
                   selectedBitratePreset === 'Balanced' && 'border-primary bg-primary/10'
                 ]"
-                :disabled="applyingBitrate"
+                :disabled="applyingBitrate || configStore.streamLoading"
+                :aria-pressed="selectedBitratePreset === 'Balanced'"
                 @click="handleBitratePresetChange('Balanced')"
               >
                 <Scale class="size-3.5" />
@@ -705,7 +713,8 @@ watch(
                   'h-auto py-1.5 px-2 flex flex-col items-center gap-0.5',
                   selectedBitratePreset === 'Quality' && 'border-primary bg-primary/10'
                 ]"
-                :disabled="applyingBitrate"
+                :disabled="applyingBitrate || configStore.streamLoading"
+                :aria-pressed="selectedBitratePreset === 'Quality'"
                 @click="handleBitratePresetChange('Quality')"
               >
                 <Image class="size-3.5" />
@@ -790,6 +799,7 @@ watch(
               <SelectTrigger size="sm" class="w-full text-xs"><SelectValue /></SelectTrigger>
               <SelectContent>
                 <SelectItem value="0x0">{{ t('videoInput.followInput') }}</SelectItem>
+                <SelectItem v-if="(selectedDeviceInfo?.input_status.width || 0) > 1920 && (selectedDeviceInfo?.input_status.height || 0) > 1080" value="1920x1080">1920x1080</SelectItem>
                 <SelectItem v-if="(selectedDeviceInfo?.input_status.width || 0) >= 1280 && (selectedDeviceInfo?.input_status.height || 0) >= 720" value="1280x720">1280x720</SelectItem>
                 <SelectItem v-if="(selectedDeviceInfo?.input_status.width || 0) >= 960 && (selectedDeviceInfo?.input_status.height || 0) >= 540" value="960x540">960x540</SelectItem>
                 <SelectItem v-if="(selectedDeviceInfo?.input_status.width || 0) >= 640 && (selectedDeviceInfo?.input_status.height || 0) >= 360" value="640x360">640x360</SelectItem>

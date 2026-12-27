@@ -4,6 +4,7 @@ use super::*;
 use crate::video::capture::status::capture_recovery_status;
 use crate::video::codec::registry::EncoderRegistry;
 use crate::video::codec::cedar::CedarDma;
+use crate::video::device::bridge::{open_subdev, probe_signal, ProbeResult};
 use hwcodec::rkmpp_dmabuf::{DmaEncoder, DmaEncoderConfig, DmaFormat};
 use std::os::fd::OwnedFd;
 
@@ -54,16 +55,20 @@ pub(super) fn eligible(config: &SharedVideoPipelineConfig) -> bool {
     {
         return false;
     }
+    hardware_dma_eligible(
+        selected_backend(config),
+        config.output_codec,
+        config.input_format,
+    )
+}
+
+pub(super) fn selected_backend(config: &SharedVideoPipelineConfig) -> Option<EncoderBackend> {
     let registry = EncoderRegistry::global();
     let selected = match config.encoder_backend {
         Some(backend) => registry.encoder_with_backend(config.output_codec, backend),
         None => registry.best_available_encoder(config.output_codec),
     };
-    hardware_dma_eligible(
-        selected.map(|e| e.backend),
-        config.output_codec,
-        config.input_format,
-    )
+    selected.map(|e| e.backend)
 }
 
 pub(super) fn prepare(
@@ -73,15 +78,11 @@ pub(super) fn prepare(
     let buffers = stream
         .export_dmabufs()
         .map_err(|e| AppError::VideoError(e.to_string()))?;
-    let selected = match config.encoder_backend {
-        Some(backend) => EncoderRegistry::global().encoder_with_backend(config.output_codec, backend),
-        None => EncoderRegistry::global().best_available_encoder(config.output_codec),
-    };
-    if selected.is_some_and(|encoder| encoder.backend == EncoderBackend::Cedar) {
+    if selected_backend(config) == Some(EncoderBackend::Cedar) {
         return CedarDma::new(
-            config.output_codec == VideoEncoderType::H265,
-            config.resolution.width,
-            config.resolution.height,
+            config.cedar_codec(),
+            stream.resolution().width,
+            stream.resolution().height,
             config.output_resolution.unwrap_or(config.resolution).width,
             config.output_resolution.unwrap_or(config.resolution).height,
             stream.stride(),
@@ -127,12 +128,69 @@ struct ActiveCapture {
     stream: CaptureStream,
 }
 
+// Both DMA and copy encoders must read the real NV12 allocation. The
+// pipeline's public geometry remains the source timing for hotplug and HID.
+fn copy_encoder(
+    stream: &CaptureStream,
+    config: &SharedVideoPipelineConfig,
+) -> Result<CaptureEncoder> {
+    let mut raw = config.clone();
+    raw.resolution = stream.resolution();
+    Ok(CaptureEncoder::Copy(Box::new(build_encoder_state(&raw)?)))
+}
+
 impl ActiveCapture {
     fn fallback(&mut self, config: &SharedVideoPipelineConfig) -> Result<()> {
         drop(self.encoder.take());
-        self.encoder = Some(CaptureEncoder::Copy(Box::new(build_encoder_state(config)?)));
+        self.encoder = Some(copy_encoder(&self.stream, config)?);
         Ok(())
     }
+}
+
+// HDMI blanking ends a healthy capture with a timeout. Count only scaled
+// starts with no delivered frame. A working native retry clears the penalty
+// so a later HDMI lock gets the fast path again.
+#[derive(Default)]
+struct VippRecovery {
+    failed_starts: u8,
+    delivered: bool,
+}
+
+impl VippRecovery {
+    fn frame(&mut self) {
+        self.failed_starts = 0;
+        self.delivered = true;
+    }
+
+    fn stopped(&mut self, scaled_timeout: bool) {
+        if scaled_timeout && !self.delivered {
+            self.failed_starts = self.failed_starts.saturating_add(1);
+        }
+        self.delivered = false;
+    }
+
+    fn retry_native(&self) -> bool {
+        self.failed_starts >= 3
+    }
+}
+
+#[test]
+fn vipp_retries_after_refresh_change_and_successful_native_recovery() {
+    let mut recovery = VippRecovery::default();
+    for _ in 0..5 {
+        recovery.frame();
+        recovery.stopped(true);
+        assert!(!recovery.retry_native());
+    }
+    recovery.stopped(true);
+    recovery.stopped(false);
+    recovery.stopped(true);
+    assert!(!recovery.retry_native());
+    recovery.stopped(true);
+    assert!(recovery.retry_native());
+    recovery.frame();
+    recovery.stopped(false);
+    assert!(!recovery.retry_native());
 }
 
 struct Completion(Arc<SharedVideoPipeline>);
@@ -149,8 +207,7 @@ impl Drop for Completion {
 #[allow(clippy::too_many_arguments)]
 pub(super) fn start(
     pipeline: Arc<SharedVideoPipeline>,
-    stream: CaptureStream,
-    encoder: DmaHardwareEncoder,
+    initial: Option<(DmaHardwareEncoder, CaptureStream)>,
     config: SharedVideoPipelineConfig,
     device: std::path::PathBuf,
     buffer_count: u32,
@@ -162,18 +219,20 @@ pub(super) fn start(
     let _ = pipeline.encoder_done.send(false);
     let _ = pipeline.running.send(true);
     let worker = pipeline.clone();
-    info!(
-        "{} DMA candidate: device={} format={:?} resolution={:?} stride={}",
-        encoder.name(),
-        device.display(),
-        stream.format(),
-        stream.resolution(),
-        stream.stride()
-    );
-    let active = ActiveCapture {
-        encoder: Some(CaptureEncoder::Dma(encoder)),
-        stream,
-    };
+    let active = initial.map(|(encoder, stream)| {
+        info!(
+            "{} DMA candidate: device={} format={:?} resolution={:?} stride={}",
+            encoder.name(),
+            device.display(),
+            stream.format(),
+            stream.resolution(),
+            stream.stride()
+        );
+        ActiveCapture {
+            encoder: Some(CaptureEncoder::Dma(encoder)),
+            stream,
+        }
+    });
     let result = std::thread::Builder::new()
         .name("rkmpp-dmabuf".into())
         .spawn(move || {
@@ -188,14 +247,13 @@ pub(super) fn start(
             "Failed to start DMA worker: {error}"
         )));
     }
-    info!("DMA capture path active: no CPU raw-frame copies");
     Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
 fn run(
     pipeline: &Arc<SharedVideoPipeline>,
-    initial: ActiveCapture,
+    mut active: Option<ActiveCapture>,
     mut config: SharedVideoPipelineConfig,
     device: std::path::PathBuf,
     buffer_count: u32,
@@ -203,9 +261,12 @@ fn run(
     mut commands: mpsc::UnboundedReceiver<PipelineCmd>,
 ) -> Result<()> {
     let policy = CaptureRecoveryPolicy::new(config.control_mode);
-    let mut active = Some(initial);
+    if active.is_some() {
+        info!("DMA capture path active: no CPU raw-frame copies");
+    }
     let mut allow_dma = true;
     let mut failures = 0u32;
+    let mut vipp = VippRecovery::default();
     let mut idle_since: Option<Instant> = None;
     let buffer_pool = Arc::new(FrameBufferPool::new(2)); // allocated only on fallback
     let mut fps_frames = 0u32;
@@ -221,6 +282,7 @@ fn run(
         if pipeline.subscriber_count() == 0 {
             if idle_since.get_or_insert_with(Instant::now).elapsed()
                 >= Duration::from_secs(AUTO_STOP_GRACE_PERIOD_SECS)
+                && pipeline.stop_if_idle()
             {
                 break;
             }
@@ -256,6 +318,27 @@ fn run(
         }
 
         if active.is_none() {
+            // A geometry change needs a fresh shared encoder. Ask the idle
+            // subdevice first to avoid starting VIN just to stop it again
+            // before the new pipeline can take ownership. Keep the normal
+            // post-open check for a switch racing this query.
+            if bridge.kind == Some(CsiBridgeKind::Lt6911)
+                && config.control_mode == VideoControlMode::SourceFollowing
+            {
+                if let Some(fd) = bridge.subdev_path.as_deref().and_then(|path| open_subdev(path).ok()) {
+                    if let ProbeResult::Locked(mode) = probe_signal(&fd, CsiBridgeKind::Lt6911) {
+                        let size = Resolution::new(mode.width, mode.height);
+                        if size != config.resolution {
+                            *pipeline.pending_sync_geometry.lock() = Some((size, config.input_format));
+                            break;
+                        }
+                    }
+                }
+            }
+            let mut next_bridge = bridge.clone();
+            if vipp.retry_native() {
+                next_bridge.vipp_output = None;
+            }
             match open_capture_stream_for_retry(
                 &device,
                 config.resolution,
@@ -263,33 +346,46 @@ fn run(
                 config.fps,
                 buffer_count.max(2),
                 Duration::from_secs(2),
-                bridge.clone(),
+                next_bridge,
                 config.control_mode,
                 is_device_lost_message,
             ) {
                 CaptureOpenResult::Opened(stream) => {
-                    if stream.resolution() != config.resolution
+                    if stream.source_resolution != config.resolution
                         || stream.format() != config.input_format
                     {
-                        *pipeline.pending_sync_geometry.lock() =
-                            Some((stream.resolution(), stream.format()));
+                        let geometry = (stream.source_resolution, stream.format());
+                        // This probe also did STREAMON. Let VIN finish its
+                        // STREAMOFF guard before the replacement pipeline opens.
+                        drop(stream);
+                        if bridge.kind == Some(CsiBridgeKind::Lt6911) {
+                            std::thread::sleep(super::source_following_restart_delay(&bridge));
+                        }
+                        *pipeline.pending_sync_geometry.lock() = Some(geometry);
                         break;
                     }
-                    config.align_source_fps(stream.source_fps());
-                    // Update only timing: a concurrently queued bitrate command
-                    // must retain the user's latest preset in the shared config.
-                    pipeline.config.blocking_write().fps = config.fps;
+                    config.align_capture_fps(&bridge, stream.source_fps());
+                    config.full_range_bt601 = stream.full_range_bt601;
+                    // Preserve any concurrently queued bitrate change.
+                    {
+                        let mut current = pipeline.config.blocking_write();
+                        current.fps = config.fps;
+                        current.full_range_bt601 = config.full_range_bt601;
+                    }
                     let encoder = if allow_dma && stream.supports_rkmpp_dmabuf() {
                         match prepare(&stream, &config) {
-                            Ok(encoder) => CaptureEncoder::Dma(encoder),
+                            Ok(encoder) => {
+                                info!("{} DMA capture resumed at {} fps", encoder.name(), config.fps);
+                                CaptureEncoder::Dma(encoder)
+                            }
                             Err(error) => {
                                 warn!("RKMPP DMA reopen failed, using copy encoder: {}", error);
                                 allow_dma = false;
-                                CaptureEncoder::Copy(Box::new(build_encoder_state(&config)?))
+                                copy_encoder(&stream, &config)?
                             }
                         }
                     } else {
-                        CaptureEncoder::Copy(Box::new(build_encoder_state(&config)?))
+                        copy_encoder(&stream, &config)?
                     };
                     active = Some(ActiveCapture {
                         encoder: Some(encoder),
@@ -368,6 +464,7 @@ fn run(
                                 config.output_codec, data, is_keyframe,
                             );
                             vec![EncodedVideoFrame {
+                                full_range_bt601: matches!(encoder, DmaHardwareEncoder::Cedar(c) if c.full_range_bt601()),
                                 data,
                                 pts_ms: pts,
                                 is_keyframe,
@@ -389,8 +486,8 @@ fn run(
                     capture.stream.next_into(&mut raw).map(|meta| {
                         let frame = VideoFrame::from_pooled(
                             Arc::new(FrameBuffer::new(raw, Some(buffer_pool.clone()))),
-                            config.resolution,
-                            config.input_format,
+                            capture.stream.resolution(),
+                            capture.stream.format(),
                             capture.stream.stride(),
                             meta.sequence,
                         );
@@ -402,6 +499,7 @@ fn run(
 
         match result {
             Ok(Ok(frames)) => {
+                vipp.frame();
                 failures = 0;
                 pipeline.notify_state(PipelineStateNotification::streaming(
                     config.resolution,
@@ -454,6 +552,14 @@ fn run(
                     }
                     status = capture_recovery_status(config.control_mode, io);
                 }
+                let timed_out = matches!(
+                    &error, CaptureReadError::Io(io) if io.kind() == std::io::ErrorKind::TimedOut
+                );
+                let scaled = capture.stream.source_resolution != capture.stream.resolution();
+                vipp.stopped(scaled && timed_out);
+                if scaled && vipp.retry_native() {
+                    warn!("Repeated VIPP start timeouts, retrying native capture");
+                }
                 // ActiveCapture drops encoder/imports before the V4L2 stream.
                 drop(active.take());
                 failures = failures.saturating_add(1);
@@ -462,7 +568,16 @@ fn run(
                     status,
                     Some(delay.as_millis() as u64),
                 ));
-                if !matches!(error, CaptureReadError::SourceChanged) {
+                if (matches!(error, CaptureReadError::SourceChanged) || timed_out)
+                    && bridge.kind == Some(CsiBridgeKind::Lt6911)
+                {
+                    // The LT6911C driver defers its host-I2C timing window
+                    // for 120 ms after STREAMOFF.  The DMA path used to
+                    // reopen immediately here, racing that guard and
+                    // producing ENOLCK or a zero-frame VIN stream.  Keep the
+                    // same bounded restart delay as the copy pipeline.
+                    std::thread::sleep(super::source_following_restart_delay(&bridge));
+                } else if !matches!(error, CaptureReadError::SourceChanged) {
                     wait_for_source_change(&bridge, delay, || {
                         pipeline.running_flag.load(Ordering::Acquire)
                     });

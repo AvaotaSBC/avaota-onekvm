@@ -18,6 +18,7 @@ import { MousePointer, Move, Loader2 } from 'lucide-vue-next'
 import HelpTooltip from '@/components/HelpTooltip.vue'
 import { useConfigStore } from '@/stores/config'
 import { HidBackend, OtgHidProfile } from '@/types/generated'
+import { clampMouseMoveSendIntervalMs, loadMouseMoveSendIntervalFromStorage } from '@/lib/mouseThrottle'
 import { usesCh9329 } from '@/lib/hidGuide'
 
 const props = defineProps<{
@@ -33,21 +34,6 @@ const emit = defineEmits<{
 
 const { t } = useI18n()
 const configStore = useConfigStore()
-
-const DEFAULT_MOUSE_MOVE_SEND_INTERVAL_MS = 16
-
-function clampMouseMoveSendIntervalMs(ms: number): number {
-  if (!Number.isFinite(ms)) return DEFAULT_MOUSE_MOVE_SEND_INTERVAL_MS
-  return Math.max(0, Math.min(1000, Math.floor(ms)))
-}
-
-function loadMouseMoveSendIntervalFromStorage(): number {
-  const raw = localStorage.getItem('hidMouseThrottle')
-  const parsed = raw === null ? NaN : Number(raw)
-  return clampMouseMoveSendIntervalMs(
-    Number.isFinite(parsed) ? parsed : DEFAULT_MOUSE_MOVE_SEND_INTERVAL_MS
-  )
-}
 
 const mouseThrottle = ref<number>(
   loadMouseMoveSendIntervalFromStorage()

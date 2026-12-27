@@ -7,9 +7,15 @@ import { useConfigStore } from '@/stores/config'
 import { useAuthStore } from '@/stores/auth'
 import { useWebSocket } from '@/composables/useWebSocket'
 import { useConsoleEvents } from '@/composables/useConsoleEvents'
+import {
+  DEFAULT_MOUSE_MOVE_SEND_INTERVAL_MS,
+  clampMouseMoveSendIntervalMs,
+  loadMouseMoveSendIntervalFromStorage,
+} from '@/lib/mouseThrottle'
 import { useHidWebSocket } from '@/composables/useHidWebSocket'
 import { useWebRTC } from '@/composables/useWebRTC'
 import { useVideoSession } from '@/composables/useVideoSession'
+import { useVideoDetail } from '@/composables/useVideoDetail'
 import { useVideoScaling, type VideoRotation } from '@/composables/useVideoScaling'
 import { useFeatureVisibility } from '@/composables/useFeatureVisibility'
 import { useTheme } from '@/composables/useTheme'
@@ -140,6 +146,7 @@ const {
   scaleMode: videoScaleMode,
   sourceSize: videoSourceSize,
   sourceSizeAvailable,
+  downscaled,
   stageClass: videoStageClass,
   containerStyle: videoContainerStyle,
   contentStyle: videoContentStyle,
@@ -147,6 +154,11 @@ const {
   clearSourceSize: clearVideoSourceSize,
   setScaleMode: setVideoScaleMode,
 } = useVideoScaling({ rotation: videoRotation })
+
+const enhanceVideoDetail = useVideoDetail(
+  webrtcVideoRef,
+  computed(() => videoMode.value !== 'mjpeg' && downscaled.value),
+)
 
 const backendFps = ref(0)
 
@@ -171,8 +183,7 @@ const keyboardLockPending = ref(false)
 const shortcutBusy = ref(false)
 let shortcutController: AbortController | null = null
 const activeModifierMask = ref(0)
-const mousePosition = ref({ x: 0, y: 0 })
-const lastMousePosition = ref({ x: 0, y: 0 })
+let lastAbsoluteMove: { time: number; x: number; y: number } | null = null
 const isPointerLocked = ref(false)
 
 const localCrosshairPos = ref<{ x: number; y: number } | null>(null)
@@ -205,10 +216,9 @@ const TOUCH_DOUBLE_TAP_DISTANCE_PX = 24
 let touchPointer: TouchPointerState | null = null
 let pendingTouchTap: PendingTouchTap | null = null
 
-const DEFAULT_MOUSE_MOVE_SEND_INTERVAL_MS = 16
 let mouseMoveSendIntervalMs = DEFAULT_MOUSE_MOVE_SEND_INTERVAL_MS
 let mouseFlushTimer: ReturnType<typeof setTimeout> | null = null
-let lastMouseMoveSendTime = 0
+let lastMouseMoveSendTime = -Infinity
 let pendingMouseMove: { type: 'move' | 'move_abs'; x: number; y: number } | null = null
 let accumulatedDelta = { x: 0, y: 0 }
 
@@ -221,6 +231,7 @@ function syncMouseModeFromConfig() {
   if (typeof mouseAbsolute !== 'boolean') return
   const nextMode: 'absolute' | 'relative' = mouseAbsolute && configStore.hid?.backend !== 'bluetooth' ? 'absolute' : 'relative'
   if (mouseMode.value !== nextMode) {
+    lastAbsoluteMove = null
     resetTouchInput()
     mouseMode.value = nextMode
   }
@@ -2388,6 +2399,7 @@ function updateLocalCrosshairByDelta(dx: number, dy: number) {
 }
 
 function handleMouseLeaveVideo() {
+  lastAbsoluteMove = null
   if (!isPointerLocked.value) {
     localCrosshairPos.value = null
   }
@@ -2463,7 +2475,6 @@ function sendAbsoluteTouchPosition(e: PointerEvent, immediate = false) {
   const absolutePosition = getAbsoluteMousePosition(e)
   if (!absolutePosition) return
 
-  mousePosition.value = absolutePosition
   updateLocalCrosshairFromEvent(e)
 
   if (immediate) {
@@ -2593,10 +2604,6 @@ function handleTouchPointerMove(e: PointerEvent) {
   const rotatedDelta = rotateRelativeDelta(dx, dy)
   accumulatedDelta.x += rotatedDelta.dx
   accumulatedDelta.y += rotatedDelta.dy
-  mousePosition.value = {
-    x: mousePosition.value.x + rotatedDelta.dx,
-    y: mousePosition.value.y + rotatedDelta.dy,
-  }
   updateLocalCrosshairByDelta(dx, dy)
   requestMouseMoveFlush()
 }
@@ -2646,39 +2653,46 @@ function handleTouchPointerCancel(e: PointerEvent) {
   finishTouchPointer(e, false)
 }
 
+function moveAbsoluteMouse(e: MouseEvent) {
+  // Chromium can dispatch the two events for one sample in either order.
+  // Compatibility mouse events use integer coordinates. Reject stale samples
+  // but allow distinct positions sharing a reduced-precision timestamp.
+  const time = e.timeStamp
+  const x = Math.floor(e.clientX)
+  const y = Math.floor(e.clientY)
+  const prev = lastAbsoluteMove
+  if (prev && (time < prev.time || (time === prev.time && x === prev.x && y === prev.y))) return
+
+  // A native cursor follows the mouse independently of Vue, WebRTC and vsync.
+  // Clear the software crosshair left by touch or pointer lock on hybrid devices.
+  if (localCrosshairPos.value) localCrosshairPos.value = null
+  const position = getAbsoluteMousePosition(e)
+  if (!position) return
+  lastAbsoluteMove = { time, x, y }
+  pendingMouseMove = { type: 'move_abs', ...position }
+  requestMouseMoveFlush()
+}
+
+function handleRawMouseMove(e: PointerEvent) {
+  // Only absolute reports can safely supersede prior positions. Keep the
+  // existing rate limit and leave touch, pen and pointer-lock deltas alone.
+  if (mouseMode.value !== 'absolute' || e.pointerType !== 'mouse' || !e.isPrimary) return
+  moveAbsoluteMouse(e)
+}
+
 function handleMouseMove(e: MouseEvent) {
-  updateLocalCrosshairFromEvent(e)
-
-  const videoElement = getActiveVideoElement()
-  if (!videoElement) return
-
   if (mouseMode.value === 'absolute') {
-    const absolutePosition = getAbsoluteMousePosition(e)
-    if (!absolutePosition) return
-    const { x, y } = absolutePosition
-
-    mousePosition.value = { x, y }
-    pendingMouseMove = { type: 'move_abs', x, y }
-    requestMouseMoveFlush()
-  } else {
-    if (isPointerLocked.value) {
-      const dx = e.movementX
-      const dy = e.movementY
-
-      if (dx !== 0 || dy !== 0) {
-        const rotatedDelta = rotateRelativeDelta(dx, dy)
-        accumulatedDelta.x += rotatedDelta.dx
-        accumulatedDelta.y += rotatedDelta.dy
-        requestMouseMoveFlush()
-      }
-
-      const rotatedDelta = rotateRelativeDelta(dx, dy)
-      mousePosition.value = {
-        x: mousePosition.value.x + rotatedDelta.dx,
-        y: mousePosition.value.y + rotatedDelta.dy,
-      }
-    }
+    // Use the normal path on HTTP, unsupported browsers and synthesized moves.
+    moveAbsoluteMouse(e)
+    return
   }
+
+  updateLocalCrosshairFromEvent(e)
+  if (!isPointerLocked.value || (!e.movementX && !e.movementY)) return
+  const delta = rotateRelativeDelta(e.movementX, e.movementY)
+  accumulatedDelta.x += delta.dx
+  accumulatedDelta.y += delta.dy
+  requestMouseMoveFlush()
 }
 
 function hasPendingMouseMove(): boolean {
@@ -2706,53 +2720,33 @@ function flushMouseMoveOnce(): boolean {
   return true
 }
 
-function scheduleMouseMoveFlush() {
+function scheduleMouseMoveFlush(delay: number) {
   if (mouseFlushTimer !== null) return
-
-  const interval = mouseMoveSendIntervalMs
-  const now = Date.now()
-  const elapsed = now - lastMouseMoveSendTime
-  const delay = interval <= 0 ? 0 : Math.max(0, interval - elapsed)
-
   mouseFlushTimer = setTimeout(() => {
     mouseFlushTimer = null
-
-    const burstLimit = mouseMoveSendIntervalMs <= 0 ? 8 : 1
-    let sent = false
-    for (let i = 0; i < burstLimit; i++) {
-      if (!flushMouseMoveOnce()) break
-      sent = true
-      if (!hasPendingMouseMove()) break
-    }
-    if (sent) lastMouseMoveSendTime = Date.now()
-
-    if (hasPendingMouseMove()) {
-      scheduleMouseMoveFlush()
-    }
-  }, delay)
+    requestMouseMoveFlush()
+  }, Math.ceil(delay))
 }
 
 function requestMouseMoveFlush() {
+  if (!hasPendingMouseMove()) return
   const interval = mouseMoveSendIntervalMs
-  const now = Date.now()
-
-  if (interval <= 0 || now - lastMouseMoveSendTime >= interval) {
-    const burstLimit = interval <= 0 ? 8 : 1
-    let sent = false
-    for (let i = 0; i < burstLimit; i++) {
-      if (!flushMouseMoveOnce()) break
-      sent = true
-      if (!hasPendingMouseMove()) break
-    }
-    if (sent) lastMouseMoveSendTime = Date.now()
-
-    if (hasPendingMouseMove()) {
-      scheduleMouseMoveFlush()
-    }
+  const remaining = interval - (performance.now() - lastMouseMoveSendTime)
+  if (remaining > 0) {
+    scheduleMouseMoveFlush(remaining)
     return
   }
 
-  scheduleMouseMoveFlush()
+  // A new event may arrive when a scheduled timer is already due.
+  if (mouseFlushTimer !== null) {
+    clearTimeout(mouseFlushTimer)
+    mouseFlushTimer = null
+  }
+  const burstLimit = interval <= 0 ? 8 : 1
+  for (let i = 0; i < burstLimit && flushMouseMoveOnce(); i++) {
+    lastMouseMoveSendTime = performance.now()
+  }
+  if (hasPendingMouseMove()) scheduleMouseMoveFlush(interval)
 }
 
 function flushPendingMouseMovesImmediately() {
@@ -2766,7 +2760,7 @@ function flushPendingMouseMovesImmediately() {
     sent = true
   }
   if (sent) {
-    lastMouseMoveSendTime = Date.now()
+    lastMouseMoveSendTime = performance.now()
   }
 }
 
@@ -2790,10 +2784,11 @@ function handleMouseDown(e: MouseEvent) {
   if (mouseMode.value === 'absolute') {
     const absolutePosition = getAbsoluteMousePosition(e)
     if (absolutePosition) {
-      mousePosition.value = absolutePosition
       sendMouseEvent({ type: 'move_abs', ...absolutePosition })
       pendingMouseMove = null
     }
+  } else {
+    flushPendingMouseMovesImmediately()
   }
 
   const button = e.button === 0 ? 'left' : e.button === 2 ? 'right' : 'middle'
@@ -2824,12 +2819,14 @@ function handleMouseUpInternal(rawButton: number) {
     return
   }
 
+  flushPendingMouseMovesImmediately()
   pressedMouseButton.value = null
   sendMouseEvent({ type: 'up', button })
 }
 
 function handleWheel(e: WheelEvent) {
   e.preventDefault()
+  flushPendingMouseMovesImmediately()
   const scroll = e.deltaY > 0 ? -1 : 1
   sendMouseEvent({ type: 'scroll', scroll })
 }
@@ -2860,7 +2857,6 @@ function handlePointerLockChange() {
   isPointerLocked.value = document.pointerLockElement === container
 
   if (isPointerLocked.value) {
-    mousePosition.value = { x: 0, y: 0 }
     if (cursorVisible.value && container) {
       const bounds = getLocalRenderedVideoBounds()
       if (bounds) {
@@ -2882,12 +2878,14 @@ function handleFullscreenChange() {
 }
 
 function handleBlur() {
+  lastAbsoluteMove = null
   cancelShortcut()
   resetTouchInput()
   pressedKeys.value = []
   activeModifierMask.value = 0
   if (pressedMouseButton.value !== null) {
     const button = pressedMouseButton.value
+    flushPendingMouseMovesImmediately()
     pressedMouseButton.value = null
     sendMouseEvent({ type: 'up', button })
   }
@@ -2899,19 +2897,6 @@ function handleCursorVisibilityChange(e: Event) {
   if (!cursorVisible.value) {
     localCrosshairPos.value = null
   }
-}
-
-function clampMouseMoveSendIntervalMs(ms: number): number {
-  if (!Number.isFinite(ms)) return DEFAULT_MOUSE_MOVE_SEND_INTERVAL_MS
-  return Math.max(0, Math.min(1000, Math.floor(ms)))
-}
-
-function loadMouseMoveSendIntervalFromStorage(): number {
-  const raw = localStorage.getItem('hidMouseThrottle')
-  const parsed = raw === null ? NaN : Number(raw)
-  return clampMouseMoveSendIntervalMs(
-    Number.isFinite(parsed) ? parsed : DEFAULT_MOUSE_MOVE_SEND_INTERVAL_MS
-  )
 }
 
 function setMouseMoveSendInterval(ms: number) {
@@ -3025,6 +3010,7 @@ function handleVirtualKeyUp(key: CanonicalKey) {
 }
 
 function handleToggleMouseMode() {
+  lastAbsoluteMove = null
   resetTouchInput()
 
   if (mouseMode.value === 'relative' && isPointerLocked.value) {
@@ -3034,8 +3020,6 @@ function handleToggleMouseMode() {
   mouseMode.value = configStore.hid?.backend === 'bluetooth' ? 'relative' : (mouseMode.value === 'absolute' ? 'relative' : 'absolute')
   pendingMouseMove = null
   accumulatedDelta = { x: 0, y: 0 }
-  lastMousePosition.value = { x: 0, y: 0 }
-  mousePosition.value = { x: 0, y: 0 }
 }
 
 async function refreshUacAvailability() {
@@ -3349,6 +3333,7 @@ onUnmounted(() => {
             <div
               ref="videoContainerRef"
               class="relative flex shrink-0 cursor-none items-center justify-center overflow-hidden bg-black touch-none"
+              :class="{ 'native-crosshair': cursorVisible && mouseMode === 'absolute' }"
               :style="videoContainerStyle"
               tabindex="0"
               @mouseleave="handleMouseLeaveVideo"
@@ -3356,6 +3341,7 @@ onUnmounted(() => {
               @pointermove="handleTouchPointerMove"
               @pointerup="handleTouchPointerUp"
               @pointercancel="handleTouchPointerCancel"
+              @pointerrawupdate.passive="handleRawMouseMove"
               @mousemove="handleMouseMove"
               @mousedown="handleMouseDown"
               @mouseup="handleMouseUp"
@@ -3373,8 +3359,21 @@ onUnmounted(() => {
                   @load="handleVideoLoad"
                   @error="handleVideoError"
                 />
+                <!-- Restore edge contrast after fractional downscaling.
+                     Coefficients sum to one so flat colours are unchanged. -->
+                <svg class="absolute size-0 pointer-events-none" aria-hidden="true">
+                  <defs>
+                    <filter id="kvm-video-detail" color-interpolation-filters="sRGB"
+                            x="0" y="0" width="100%" height="100%">
+                      <feGaussianBlur in="SourceGraphic" stdDeviation="1" edgeMode="duplicate" result="soft" />
+                      <feComposite in="SourceGraphic" in2="soft" operator="arithmetic"
+                                   k1="0" k2="1.25" k3="-0.25" k4="0" />
+                    </filter>
+                  </defs>
+                </svg>
                 <video
                   v-show="videoMode !== 'mjpeg'"
+                  :style="{ filter: enhanceVideoDetail ? 'url(#kvm-video-detail)' : undefined }"
                   ref="webrtcVideoRef"
                   class="size-full object-contain pointer-events-none"
                   autoplay
@@ -3399,47 +3398,7 @@ onUnmounted(() => {
             }"
             aria-hidden="true"
           >
-            <svg
-              width="23"
-              height="23"
-              viewBox="-11.5 -11.5 23 23"
-              class="overflow-visible"
-            >
-              <g stroke-linecap="square">
-                <line
-                  x1="0"
-                  y1="-10"
-                  x2="0"
-                  y2="10"
-                  stroke="rgba(0,0,0,0.88)"
-                  stroke-width="3"
-                />
-                <line
-                  x1="-10"
-                  y1="0"
-                  x2="10"
-                  y2="0"
-                  stroke="rgba(0,0,0,0.88)"
-                  stroke-width="3"
-                />
-                <line
-                  x1="0"
-                  y1="-10"
-                  x2="0"
-                  y2="10"
-                  stroke="rgba(255,255,255,0.95)"
-                  stroke-width="1"
-                />
-                <line
-                  x1="-10"
-                  y1="0"
-                  x2="10"
-                  y2="0"
-                  stroke="rgba(255,255,255,0.95)"
-                  stroke-width="1"
-                />
-              </g>
-            </svg>
+            <img src="@/assets/crosshair.svg" width="23" height="23" alt="" draggable="false" />
           </div>
           <Transition name="fade">
             <div
@@ -3578,8 +3537,6 @@ onUnmounted(() => {
       :scroll-lock="keyboardLed.scrollLock"
       :keyboard-led-enabled="keyboardLedEnabled"
       :keyboard-lock-disabled="hidStatus !== 'connected' || keyboardLockPending || shortcutBusy"
-      :mouse-position="mousePosition"
-      :debug-mode="false"
       @toggle-lock="toggleKeyboardLock"
     />
     <StatsSheet
@@ -3641,6 +3598,10 @@ onUnmounted(() => {
 </template>
 
 <style scoped>
+.native-crosshair {
+  cursor: url('../assets/crosshair.svg') 11 11, crosshair;
+}
+
 /* Keep the action bar in one DOM location while changing only its placement.
    Moving a live Teleport target during a layout switch can leave stale portal
    nodes behind when the target is conditionally rendered. */

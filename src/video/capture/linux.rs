@@ -48,6 +48,82 @@ fn append_capture_plane(dst: &mut Vec<u8>, mapping: &[u8], offset: usize, bytes:
     dst.extend_from_slice(&mapping[start..end]);
 }
 
+fn lt6911_full_range_bt601(
+    kind: Option<CsiBridgeKind>,
+    format: &v4l2r::bindings::v4l2_format,
+) -> bool {
+    use v4l2r::{Colorspace, Quantization, YCbCrEncoding};
+
+    if kind != Some(CsiBridgeKind::Lt6911)
+        || format.type_ != v4l2r::bindings::v4l2_buf_type_V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE
+    {
+        return false;
+    }
+    // SAFETY: the queue type selects pix_mp. NV12 selects the YCbCr union member.
+    let pix = unsafe { &format.fmt.pix_mp };
+    if pix.pixelformat != u32::from_le_bytes(*b"NV12") || pix.colorspace != Colorspace::Jpeg as u32 {
+        return false;
+    }
+    let matrix = unsafe { pix.__bindgen_anon_1.ycbcr_enc };
+    (matrix == YCbCrEncoding::Default as u8 || matrix == YCbCrEncoding::E601 as u8)
+        && (pix.quantization == Quantization::Default as u8
+            || pix.quantization == Quantization::FullRange as u8)
+}
+
+// The LT6911 can unlock between QUERY_DV_TIMINGS and S_FMT/STREAMON.
+// A transient lock error must enter the normal source-change retry path.
+fn capture_setup_error(
+    kind: Option<CsiBridgeKind>,
+    operation: &str,
+    error: impl std::fmt::Display + Into<Errno>,
+) -> AppError {
+    let message = format!("{operation}: {error}");
+    if kind == Some(CsiBridgeKind::Lt6911) {
+        let status = match error.into() {
+            Errno::ENOLINK => SignalStatus::NoSignal,
+            Errno::ENOLCK | Errno::EAGAIN => SignalStatus::NoSync,
+            _ => return AppError::VideoError(message),
+        };
+        debug!("{message}, waiting for LT6911 lock");
+        return AppError::CaptureNoSignal { kind: status.as_str().to_string() };
+    }
+    AppError::VideoError(message)
+}
+
+// Bound recovery from a zero-frame VIN start. Six source periods allow for
+// the first partial frame and buffer priming. Keep the caller's shorter
+// deadline and the legacy timeout on other devices or unknown timings.
+fn vin_frame_timeout(timeout: Duration, fps: Option<f64>) -> Duration {
+    match fps {
+        Some(rate) if (20.0..=61.0).contains(&rate) => {
+            timeout.min(Duration::from_secs_f64((6.0 / rate).max(0.18)))
+        }
+        _ => timeout,
+    }
+}
+
+// VIN can occasionally start with repeated short lines. Some buffers still
+// arrive, so the normal two-second timeout never fires. Count only time spent
+// waiting for the device, excluding work in Cedar, the browser and the network.
+#[derive(Default)]
+struct VinFrameWait {
+    elapsed: Duration,
+    count: u32,
+}
+
+impl VinFrameWait {
+    fn starved(&mut self, wait: Duration, fps: f64) -> bool {
+        self.elapsed += wait.min(Duration::from_millis(150));
+        self.count += 1;
+        if self.elapsed < Duration::from_millis(350) && self.count < 90 {
+            return false;
+        }
+        let starved = self.elapsed.as_secs_f64() * fps > 3.0 * self.count as f64;
+        *self = Self::default();
+        starved
+    }
+}
+
 fn lt6911_raw_geometry(debug: &str) -> Option<Resolution> {
     let raw = debug
         .split_whitespace()
@@ -61,11 +137,17 @@ fn lt6911_raw_geometry(debug: &str) -> Option<Resolution> {
 pub struct BridgeContext {
     pub subdev_path: Option<PathBuf>,
     pub kind: Option<CsiBridgeKind>,
+    // Only the Cedar DMA worker supplies an output size for VIN to try.
+    pub(crate) vipp_output: Option<Resolution>,
 }
 
 impl BridgeContext {
     pub fn from_parts(subdev_path: Option<PathBuf>, kind: Option<CsiBridgeKind>) -> Self {
-        Self { subdev_path, kind }
+        Self {
+            subdev_path,
+            kind,
+            vipp_output: None,
+        }
     }
 
     pub fn has_subdev(&self) -> bool {
@@ -73,13 +155,36 @@ impl BridgeContext {
     }
 }
 
+// These reductions preserve the aspect ratio and are exact in the
+// scaler's 1/256 steps, so VIN doesn't have to crop the image.
+// Only enable the verified LT6911C + T527 NV12 paths. Other sizes and
+// automatic/native output keep the original capture and encoder scaler.
+fn vipp_target(input: Resolution, output: Option<Resolution>) -> Option<Resolution> {
+    let out = output?;
+    match (input.width, input.height, out.width, out.height) {
+        (3840, 2160, 1920, 1080)
+        | (3840, 2160, 1280, 720)
+        | (3840, 2160, 960, 540)
+        | (3840, 2160, 640, 360)
+        | (2560, 1440, 1280, 720)
+        | (2560, 1440, 640, 360)
+        | (1920, 1080, 1280, 720)
+        | (1920, 1080, 960, 540)
+        | (1920, 1080, 640, 360) => Some(out),
+        _ => None,
+    }
+}
+
 /// V4L2 capture stream backed by v4l2r ioctl.
 pub struct CaptureStream {
     fd: File,
     queue: QueueType,
+    // HDMI geometry can differ from the dimensions of the exported buffers.
+    pub(crate) source_resolution: Resolution,
     resolution: Resolution,
     format: PixelFormat,
     source_fps: Option<f64>,
+    pub(crate) full_range_bt601: bool,
     stride: u32,
     timeout: Duration,
     mappings: Vec<Vec<PlaneMapping>>,
@@ -89,6 +194,7 @@ pub struct CaptureStream {
     native_hdmirx_next_state_check: Option<Instant>,
     lt6911_signal_debug_path: Option<PathBuf>,
     lt6911_next_state_check: Option<Instant>,
+    vin_frame_wait: VinFrameWait,
     #[cfg(feature = "rkmpp")]
     dma_layout_bytes: Option<usize>,
 }
@@ -263,10 +369,61 @@ impl CaptureStream {
             fmt.pixelformat = requested_fourcc;
         }
 
-        let actual_fmt: V4l2rFormat = ioctl::s_fmt(&mut fd, (queue, &fmt))
-            .map_err(|e| AppError::VideoError(format!("Failed to set device format: {}", e)))?;
+        let input = Resolution::new(target_w, target_h);
+        let scaled = if is_source_following
+            && bridge.kind == Some(CsiBridgeKind::Lt6911)
+            && subdev_dv_mode.is_some()
+            && caps.driver == "sunxi-vin"
+            && caps.bus_info == "platform:5800800.vind"
+            && queue == QueueType::VideoCaptureMplane
+            && format == PixelFormat::Nv12
+        {
+            vipp_target(input, bridge.vipp_output)
+        } else {
+            None
+        };
+        let scaled_format = scaled.and_then(|size| {
+            // Do not reuse G_FMT plane sizes from a previous capture.
+            let small = V4l2rFormat::from((
+                &format.to_fourcc(),
+                (size.width as usize, size.height as usize),
+            ));
+            let raw: v4l2r::bindings::v4l2_format =
+                ioctl::s_fmt(&mut fd, (queue, &small)).ok()?;
+            let f = V4l2rFormat::try_from(raw).ok()?;
+            (f.width == size.width
+                && f.height == size.height
+                && f.pixelformat == requested_fourcc
+                && f.plane_fmt.len() == 1
+                && f.plane_fmt[0].bytesperline == size.width)
+                .then_some(raw)
+        });
+        let negotiated = match scaled_format {
+            Some(raw) => raw,
+            None => {
+                if scaled.is_some() {
+                    warn!("VIPP layout unavailable, using native capture");
+                }
+                ioctl::s_fmt(&mut fd, (queue, &fmt))
+                    .map_err(|e| capture_setup_error(bridge.kind, "Failed to set device format", e))?
+            }
+        };
+        // v4l2r::Format drops the colour metadata. Preserve VIN's actual
+        // S_FMT result before conversion, including any explicit overrides.
+        let full_range_bt601 = lt6911_full_range_bt601(bridge.kind, &negotiated);
+        let actual_fmt = V4l2rFormat::try_from(negotiated)
+            .map_err(|e| AppError::VideoError(format!("Invalid negotiated format: {e}")))?;
 
         let actual_resolution = Resolution::new(actual_fmt.width, actual_fmt.height);
+        let source_resolution = if scaled_format.is_some() {
+            info!(
+                "VIPP capture {}x{} -> {}x{} NV12",
+                input.width, input.height, actual_resolution.width, actual_resolution.height
+            );
+            input
+        } else {
+            actual_resolution
+        };
         let actual_format = match PixelFormat::from_v4l2r(actual_fmt.pixelformat) {
             Some(format) => format,
             None if is_native_hdmirx => {
@@ -380,12 +537,20 @@ impl CaptureStream {
             .minimum_bytes()
         });
 
+        let source_fps = dv_mode.as_ref().and_then(|mode| mode.fps);
+        let timeout = if lt6911_signal_debug_path.is_some() && is_source_following {
+            vin_frame_timeout(timeout, source_fps)
+        } else {
+            timeout
+        };
         let mut stream = Self {
             fd,
             queue,
+            source_resolution,
             resolution: actual_resolution,
             format: actual_format,
-            source_fps: dv_mode.as_ref().and_then(|mode| mode.fps),
+            full_range_bt601,
+            source_fps,
             stride,
             timeout,
             mappings,
@@ -395,13 +560,14 @@ impl CaptureStream {
             native_hdmirx_next_state_check,
             lt6911_signal_debug_path,
             lt6911_next_state_check,
+            vin_frame_wait: VinFrameWait::default(),
             #[cfg(feature = "rkmpp")]
             dma_layout_bytes,
         };
 
         stream.queue_all_buffers()?;
         ioctl::streamon(&stream.fd, stream.queue)
-            .map_err(|e| AppError::VideoError(format!("Failed to start capture stream: {}", e)))?;
+            .map_err(|e| capture_setup_error(stream.bridge_kind, "Failed to start capture stream", e))?;
 
         // When the subdev path was used, SOURCE_CHANGE was already
         // subscribed *there* (the rkcif video node returns ENOTTY).
@@ -487,7 +653,16 @@ impl CaptureStream {
     }
 
     fn dequeue_buffer(&mut self) -> std::result::Result<V4l2Buffer, CaptureReadError> {
+        let vin_probe = self.lt6911_signal_debug_path.as_ref().and(self.source_fps)
+            .filter(|fps| (20.0..=61.0).contains(fps))
+            .map(|fps| (Instant::now(), fps));
         self.wait_ready()?;
+        if let Some((start, fps)) = vin_probe {
+            if self.vin_frame_wait.starved(start.elapsed(), fps) {
+                warn!("LT6911 VIN frame delivery stalled, requesting stream re-open");
+                return Err(CaptureReadError::SourceChanged);
+            }
+        }
 
         if self
             .lt6911_next_state_check
@@ -939,7 +1114,7 @@ impl CaptureStream {
         let Ok(debug) = std::fs::read_to_string(path) else {
             return false;
         };
-        lt6911_raw_geometry(&debug).is_some_and(|current| current != self.resolution)
+        lt6911_raw_geometry(&debug).is_some_and(|current| current != self.source_resolution)
     }
 
     fn native_hdmirx_state_changed(&self) -> bool {
@@ -1303,6 +1478,103 @@ mod tests {
         NativeHdmirxState,
     };
     use crate::video::format::PixelFormat;
+
+    #[test]
+    fn vipp_keeps_native_and_unverified_sizes_on_the_original_path() {
+        use super::{vipp_target, Resolution};
+        let uhd = Resolution::new(3840, 2160);
+        let qhd = Resolution::new(2560, 1440);
+        let hd = Resolution::new(1280, 720);
+        assert_eq!(vipp_target(uhd, None), None);
+        assert_eq!(vipp_target(uhd, Some(uhd)), None);
+        assert_eq!(vipp_target(uhd, Some(qhd)), None);
+        assert_eq!(vipp_target(Resolution::new(2560, 1600), Some(hd)), None);
+        assert_eq!(vipp_target(qhd, Some(hd)), Some(hd));
+        assert_eq!(vipp_target(qhd, Some(Resolution::new(960, 540))), None);
+        let fhd = Resolution::new(1920, 1080);
+        assert_eq!(vipp_target(fhd, Some(fhd)), None);
+        assert_eq!(vipp_target(hd, Some(fhd)), None);
+        for (w, h) in [(1920, 1080), (1280, 720), (960, 540), (640, 360)] {
+            let out = Resolution::new(w, h);
+            assert_eq!(vipp_target(uhd, Some(out)), Some(out));
+            if out != fhd {
+                assert_eq!(vipp_target(fhd, Some(out)), Some(out));
+            }
+            if w == 640 {
+                assert_eq!(vipp_target(qhd, Some(out)), Some(out));
+            }
+            assert_eq!(3840 * 256 % w, 0);
+            assert_eq!(1920 * 256 % w, 0);
+            assert_eq!(w * 9, h * 16);
+        }
+    }
+
+    #[test]
+    fn lt6911_transient_streamon_errors_wait_for_relock() {
+        use super::{capture_setup_error, ioctl::StreamOnError, AppError, CsiBridgeKind, Errno};
+        let lt = Some(CsiBridgeKind::Lt6911);
+        for errno in [Errno::ENOLCK, Errno::EAGAIN, Errno::ENOLINK] {
+            let error = capture_setup_error(lt, "test", StreamOnError::IoctlError(errno));
+            assert!(matches!(error, AppError::CaptureNoSignal { .. }));
+        }
+        for (kind, errno) in [(None, Errno::ENOLCK), (lt, Errno::EINVAL), (lt, Errno::ENODEV)] {
+            let error = capture_setup_error(kind, "test", StreamOnError::IoctlError(errno));
+            assert!(matches!(error, AppError::VideoError(_)));
+        }
+    }
+
+    #[test]
+    fn lt6911_timeout_respects_source_period_and_shorter_deadlines() {
+        use super::{vin_frame_timeout, Duration};
+        let long = Duration::from_secs(2);
+        let short = Duration::from_millis(50);
+        assert_eq!(vin_frame_timeout(long, None), long);
+        assert_eq!(vin_frame_timeout(long, Some(15.0)), long);
+        assert_eq!(vin_frame_timeout(short, Some(60.0)), short);
+        assert_eq!(vin_frame_timeout(long, Some(24.0)), Duration::from_millis(250));
+        assert_eq!(vin_frame_timeout(long, Some(60.0)), Duration::from_millis(180));
+    }
+
+    #[test]
+    fn vin_wait_ignores_one_slow_frame_and_normal_uhd() {
+        use super::{Duration, VinFrameWait};
+        let mut vin = VinFrameWait::default();
+        assert!(!vin.starved(Duration::from_secs(1), 60.0));
+        for _ in 0..100 {
+            assert!(!vin.starved(Duration::from_millis(17), 60.0));
+        }
+        for _ in 0..60 {
+            assert!(!vin.starved(Duration::from_millis(42), 24.0));
+        }
+        assert!((0..16).any(|_| vin.starved(Duration::from_millis(100), 60.0)));
+    }
+
+    #[test]
+    fn only_lt6911_jpeg_nv12_selects_full_range_bt601() {
+        use super::{lt6911_full_range_bt601, CsiBridgeKind};
+        use v4l2r::{bindings, Colorspace, Quantization, YCbCrEncoding};
+
+        let mut fmt = bindings::v4l2_format::default();
+        fmt.type_ = bindings::v4l2_buf_type_V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE;
+        fmt.fmt.pix_mp.pixelformat = u32::from_le_bytes(*b"NV12");
+        fmt.fmt.pix_mp.colorspace = Colorspace::Jpeg as u32;
+        let lt = Some(CsiBridgeKind::Lt6911);
+        assert!(lt6911_full_range_bt601(lt, &fmt));
+        assert!(!lt6911_full_range_bt601(None, &fmt));
+        assert!(!lt6911_full_range_bt601(Some(CsiBridgeKind::Tc358743), &fmt));
+        fmt.fmt.pix_mp.quantization = Quantization::LimRange as u8;
+        assert!(!lt6911_full_range_bt601(lt, &fmt));
+        fmt.fmt.pix_mp.quantization = Quantization::FullRange as u8;
+        fmt.fmt.pix_mp.__bindgen_anon_1.ycbcr_enc = YCbCrEncoding::E709 as u8;
+        assert!(!lt6911_full_range_bt601(lt, &fmt));
+        fmt.fmt.pix_mp.__bindgen_anon_1.ycbcr_enc = YCbCrEncoding::E601 as u8;
+        assert!(lt6911_full_range_bt601(lt, &fmt));
+        fmt.fmt.pix_mp.colorspace = Colorspace::Rec709 as u32;
+        assert!(!lt6911_full_range_bt601(lt, &fmt));
+        fmt.fmt.pix_mp.colorspace = Colorspace::Jpeg as u32;
+        fmt.fmt.pix_mp.pixelformat = u32::from_le_bytes(*b"YUYV");
+        assert!(!lt6911_full_range_bt601(lt, &fmt));
+    }
 
     #[test]
     fn parses_lt6911_raw_geometry() {

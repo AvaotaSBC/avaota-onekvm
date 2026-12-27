@@ -17,6 +17,8 @@ import {
   AlertDialogCancel,
 } from '@/components/ui/alert-dialog'
 
+defineProps<{ compact?: boolean }>()
+
 type PowerAction = 'reboot' | 'poweroff'
 const { t } = useI18n()
 const system = useSystemStore()
@@ -43,7 +45,8 @@ async function confirm() {
   busy.value = true
   error.value = ''
   try {
-    await systemApi.hostPower(action)
+    const response = await systemApi.hostPower(action)
+    if (!response.success) throw new Error(response.message || t('settingsUi.deviceActionFailed'))
     accepted.value = action
     dialogOpen.value = false
   } catch (cause) {
@@ -55,37 +58,52 @@ async function confirm() {
 </script>
 
 <template>
-  <Card v-if="system.platform?.mode === 'linux'" class="system-device-controls">
-    <CardHeader class="settings-card-heading">
-      <CardTitle :help="t('settingsUi.deviceControlsHelp')">{{
-        t('settingsUi.deviceControls')
-      }}</CardTitle>
-      <div class="settings-card-actions">
-        <Button
-          data-device-action="reboot"
-          variant="outline"
-          :disabled="busy || !!accepted"
-          @click="ask('reboot')"
-        >
-          <RotateCw class="size-4" />{{ t('settingsUi.reboot') }}
-        </Button>
-        <Button
-          data-device-action="poweroff"
-          variant="outline"
-          class="text-destructive hover:text-destructive"
-          :disabled="busy || !!accepted"
-          @click="ask('poweroff')"
-        >
-          <Power class="size-4" />{{ t('settingsUi.poweroff') }}
-        </Button>
-      </div>
-    </CardHeader>
-    <CardContent>
-      <p class="text-sm text-muted-foreground">{{ t('settingsUi.deviceControlsHelp') }}</p>
-      <p v-if="accepted" role="status" class="mt-2 text-sm">
-        {{ t(accepted === 'reboot' ? 'settingsUi.rebootSent' : 'settingsUi.poweroffSent') }}
-      </p>
-    </CardContent>
+  <template v-if="system.platform?.mode === 'linux'">
+    <div v-if="compact" class="border-t pt-2">
+      <Button
+        data-device-action="poweroff"
+        variant="outline"
+        size="sm"
+        class="h-8 w-full gap-2 text-xs text-destructive hover:text-destructive"
+        :disabled="busy || !!accepted"
+        @click="ask('poweroff')"
+      >
+        <Power class="size-3" />{{ t('settingsUi.poweroffKvm') }}
+      </Button>
+      <p v-if="accepted" role="status" class="mt-2 text-xs">{{ t('settingsUi.poweroffSent') }}</p>
+    </div>
+    <Card v-else class="system-device-controls">
+      <CardHeader class="settings-card-heading">
+        <CardTitle :help="t('settingsUi.deviceControlsHelp')">{{
+          t('settingsUi.deviceControls')
+        }}</CardTitle>
+        <div class="settings-card-actions">
+          <Button
+            data-device-action="reboot"
+            variant="outline"
+            :disabled="busy || !!accepted"
+            @click="ask('reboot')"
+          >
+            <RotateCw class="size-4" />{{ t('settingsUi.reboot') }}
+          </Button>
+          <Button
+            data-device-action="poweroff"
+            variant="outline"
+            class="text-destructive hover:text-destructive"
+            :disabled="busy || !!accepted"
+            @click="ask('poweroff')"
+          >
+            <Power class="size-4" />{{ t('settingsUi.poweroff') }}
+          </Button>
+        </div>
+      </CardHeader>
+      <CardContent>
+        <p class="text-sm text-muted-foreground">{{ t('settingsUi.deviceControlsHelp') }}</p>
+        <p v-if="accepted" role="status" class="mt-2 text-sm">
+          {{ t(accepted === 'reboot' ? 'settingsUi.rebootSent' : 'settingsUi.poweroffSent') }}
+        </p>
+      </CardContent>
+    </Card>
     <AlertDialog :open="dialogOpen" @update:open="setOpen">
       <AlertDialogContent>
         <AlertDialogHeader>
@@ -114,5 +132,5 @@ async function confirm() {
         </AlertDialogFooter>
       </AlertDialogContent>
     </AlertDialog>
-  </Card>
+  </template>
 </template>

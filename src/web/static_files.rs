@@ -135,10 +135,17 @@ fn static_response(path: &str, data: Vec<u8>) -> Response<Body> {
         .first_or_octet_stream()
         .to_string();
 
+    // A firmware upgrade replaces the hashed asset names. Revalidate
+    // the SPA entry point so a returning browser loads the new bundle.
+    let cache = if path == "index.html" {
+        "no-cache"
+    } else {
+        "public, max-age=86400"
+    };
     Response::builder()
         .status(StatusCode::OK)
         .header(header::CONTENT_TYPE, mime)
-        .header(header::CACHE_CONTROL, "public, max-age=86400")
+        .header(header::CACHE_CONTROL, cache)
         .body(Body::from(data))
         .unwrap()
 }
@@ -162,4 +169,20 @@ pub fn not_found_html() -> String {
 </body>
 </html>"#
         .to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn revalidate_spa_index_across_upgrades() {
+        for (path, cache) in [
+            ("index.html", "no-cache"),
+            ("assets/index-hash.js", "public, max-age=86400"),
+        ] {
+            let res = static_response(path, vec![]);
+            assert_eq!(res.headers()[header::CACHE_CONTROL], cache);
+        }
+    }
 }

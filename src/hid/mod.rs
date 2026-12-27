@@ -127,6 +127,33 @@ enum QueuedHidEvent {
     ),
 }
 
+impl QueuedHidEvent {
+    fn is_absolute_motion(&self) -> bool {
+        matches!(self, Self::Mouse(event) if event.event_type == MouseEventType::MoveAbs)
+    }
+}
+
+// Only consecutive, unacknowledged absolute positions can supersede each
+// other. Keep the first click, key, scroll, relative move or confirmation
+// in order and bound the work even when a sender never stops moving.
+fn latest_position(
+    mut event: QueuedHidEvent,
+    rx: &mut mpsc::Receiver<QueuedHidEvent>,
+    deferred: &mut Option<QueuedHidEvent>,
+) -> QueuedHidEvent {
+    if event.is_absolute_motion() {
+        for _ in 0..rx.len() {
+            let Ok(next) = rx.try_recv() else { break };
+            if !next.is_absolute_motion() {
+                *deferred = Some(next);
+                break;
+            }
+            event = next;
+        }
+    }
+    event
+}
+
 pub struct HidController {
     backend_factory: HidBackendFactory,
     backend: Arc<RwLock<Option<Arc<dyn HidBackend>>>>,
@@ -309,11 +336,10 @@ impl HidController {
             ));
         }
 
-        if matches!(
-            event.event_type,
-            MouseEventType::Move | MouseEventType::MoveAbs
-        ) {
-            self.enqueue_mouse_move(event)
+        // Preserve relative deltas on overflow. Absolute motion stays in
+        // the FIFO so a newer position cannot jump ahead of an older batch.
+        if event.event_type == MouseEventType::Move {
+            self.enqueue_relative_move(event)
         } else {
             self.enqueue_event(QueuedHidEvent::Mouse(event)).await
         }
@@ -570,12 +596,18 @@ impl HidController {
 
         let handle = tokio::spawn(async move {
             let mut rx = rx;
+            let mut deferred = None;
             let mut next_poll = tokio::time::Instant::now();
             loop {
                 let delay = jiggler.lock().delay();
                 let event = tokio::select! {
                     biased;
-                    event = rx.recv() => match event {
+                    event = async {
+                        match deferred.take() {
+                            Some(event) => Some(event),
+                            None => rx.recv().await,
+                        }
+                    } => match event {
                         Some(event) => event,
                         None => break,
                     },
@@ -622,6 +654,7 @@ impl HidController {
                     process_hid_event(QueuedHidEvent::Reset, &backend, &jiggler).await;
                     continue;
                 }
+                let event = latest_position(event, &mut rx, &mut deferred);
                 process_hid_event(event, &backend, &jiggler).await;
 
                 if pending_move_flag.swap(false, Ordering::AcqRel) {
@@ -684,7 +717,7 @@ impl HidController {
         }
     }
 
-    fn enqueue_mouse_move(&self, event: MouseEvent) -> Result<()> {
+    fn enqueue_relative_move(&self, event: MouseEvent) -> Result<()> {
         self.jiggler.lock().activity(std::time::Instant::now());
         match self.hid_tx.try_send(QueuedHidEvent::Mouse(event.clone())) {
             Ok(_) => Ok(()),
@@ -701,7 +734,9 @@ impl HidController {
 
     async fn enqueue_event(&self, event: QueuedHidEvent) -> Result<()> {
         self.jiggler.lock().activity(std::time::Instant::now());
-        self.jiggler_changed.notify_one();
+        if !event.is_absolute_motion() {
+            self.jiggler_changed.notify_one();
+        }
         match self.hid_tx.try_send(event) {
             Ok(_) => Ok(()),
             Err(mpsc::error::TrySendError::Full(ev)) => {
@@ -945,6 +980,65 @@ fn merge_pending_move(pending: &mut Option<MouseEvent>, event: MouseEvent) {
 #[cfg(test)]
 mod queue_tests {
     use super::*;
+
+    #[tokio::test]
+    async fn absolute_bursts_keep_the_last_position_before_each_button() {
+        #[cfg(unix)]
+        let controller = HidController::new(HidBackendType::None, None);
+        #[cfg(not(unix))]
+        let controller = HidController::new(HidBackendType::None);
+        let backend = test_support::RecordingBackend::new();
+        *controller.backend.write().await = Some(backend.clone());
+        controller.sync_runtime_state_from_backend().await;
+        for event in [
+            MouseEvent::move_abs(1, 2),
+            MouseEvent::move_abs(3, 4),
+            MouseEvent::button_down(MouseButton::Left),
+            MouseEvent::move_abs(5, 6),
+            MouseEvent::move_abs(7, 8),
+            MouseEvent::button_up(MouseButton::Left),
+        ] {
+            controller.send_mouse(event).await.unwrap();
+        }
+        controller.start_event_worker().await;
+        controller
+            .send_mouse_confirmed(MouseEvent::move_abs(9, 10))
+            .await
+            .unwrap();
+        let events = backend.events.lock();
+        assert_eq!(events.len(), 5);
+        assert_eq!((events[0].x, events[0].y), (3, 4));
+        assert_eq!(events[1].event_type, MouseEventType::Down);
+        assert_eq!((events[2].x, events[2].y), (7, 8));
+        assert_eq!(events[3].event_type, MouseEventType::Up);
+        assert_eq!((events[4].x, events[4].y), (9, 10));
+    }
+
+    #[test]
+    fn absolute_motion_does_not_cross_an_ordering_boundary() {
+        let (reply, _result) = tokio::sync::oneshot::channel();
+        let absolute = |x| QueuedHidEvent::Mouse(MouseEvent::move_abs(x, 0));
+        for barrier in [
+            QueuedHidEvent::Mouse(MouseEvent::move_rel(1, -1)),
+            QueuedHidEvent::Keyboard(KeyboardEvent::key_up(
+                CanonicalKey::KeyA,
+                KeyboardModifiers::default(),
+            )),
+            QueuedHidEvent::Mouse(MouseEvent::scroll(1)),
+            QueuedHidEvent::Reset,
+            QueuedHidEvent::Confirmed(Box::new(absolute(3)), reply),
+        ] {
+            let (tx, mut rx) = mpsc::channel(3);
+            tx.try_send(absolute(2)).unwrap();
+            tx.try_send(barrier).unwrap();
+            tx.try_send(absolute(4)).unwrap();
+            let mut deferred = None;
+            let pos = latest_position(absolute(1), &mut rx, &mut deferred);
+            assert!(matches!(pos, QueuedHidEvent::Mouse(m) if m.x == 2));
+            assert!(!deferred.unwrap().is_absolute_motion());
+            assert!(matches!(rx.try_recv(), Ok(QueuedHidEvent::Mouse(m)) if m.x == 4));
+        }
+    }
 
     #[tokio::test]
     async fn large_relative_motion_is_split_at_the_backend() {

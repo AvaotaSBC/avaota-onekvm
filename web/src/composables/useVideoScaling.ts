@@ -1,6 +1,6 @@
 import { computed, nextTick, ref, watch } from 'vue'
 import type { CSSProperties, Ref } from 'vue'
-import { useElementSize } from '@vueuse/core'
+import { useDevicePixelRatio, useElementSize } from '@vueuse/core'
 
 export type VideoScaleMode = 'fit' | 'actual'
 export type VideoRotation = 0 | 90 | 180 | 270
@@ -44,6 +44,15 @@ export function useVideoScaling(options: { rotation?: Readonly<Ref<VideoRotation
       width: Math.max(1, Math.floor(source.width * scale)),
       height: Math.max(1, Math.floor(source.height * scale)),
     }
+  })
+
+  const { pixelRatio } = useDevicePixelRatio()
+  const downscaled = computed(() => {
+    const fitted = fittedSize.value
+    const source = rotatedSourceSize.value
+    if (effectiveScaleMode.value !== 'fit' || !fitted || !source) return false
+    const scale = fitted.width * pixelRatio.value / source.width
+    return scale >= 0.5 && scale < 0.99
   })
 
   const stageClass = computed(() => effectiveScaleMode.value === 'actual'
@@ -111,6 +120,7 @@ export function useVideoScaling(options: { rotation?: Readonly<Ref<VideoRotation
     scaleMode,
     sourceSize,
     sourceSizeAvailable,
+    downscaled,
     stageClass,
     containerStyle,
     contentStyle,

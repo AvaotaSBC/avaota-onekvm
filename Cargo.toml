@@ -44,6 +44,7 @@ desktop = [
     "dep:time",
     "dep:tempfile",
     "dep:bytes",
+    "dep:memchr",
     "dep:bytemuck",
     "dep:xxhash-rust",
     "dep:async-stream",
@@ -134,6 +135,7 @@ time = { version = "0.3", features = ["serde", "formatting", "parsing"], optiona
 
 # Bytes handling
 bytes = { version = "1", optional = true }
+memchr = { version = "2", optional = true }
 bytemuck = { version = "1.24", features = ["derive"], optional = true }
 
 # Frame deduplication (hash-based comparison)

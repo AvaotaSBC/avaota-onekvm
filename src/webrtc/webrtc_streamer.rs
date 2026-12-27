@@ -248,12 +248,13 @@ impl WebRtcStreamer {
         };
 
         let subscriber_count = pipeline.subscriber_count();
-        if Self::should_stop_pipeline(session_count, subscriber_count) {
+        // An offer can subscribe between the two counts and the stop.
+        // Recheck with registration excluded, just like the worker's idle timer.
+        if Self::should_stop_pipeline(session_count, subscriber_count) && pipeline.stop_if_idle() {
             info!(
                 "{} stopping video pipeline (sessions={}, subscribers={})",
                 reason, session_count, subscriber_count
             );
-            pipeline.stop();
         } else {
             debug!(
                 "Keeping video pipeline alive (reason={}, sessions={}, subscribers={})",
@@ -529,6 +530,7 @@ impl WebRtcStreamer {
                 resolution: config.resolution,
                 output_resolution: cedar_output_resolution(&config, codec),
                 input_format: config.input_format,
+                full_range_bt601: false,
                 output_codec: Self::codec_type_to_encoder_type(codec),
                 bitrate_preset: config.bitrate_preset,
                 fps: config.fps,
@@ -1081,8 +1083,19 @@ impl WebRtcStreamer {
         let session_id = uuid::Uuid::new_v4().to_string();
         let codec = *self.video_codec.read().await;
 
-        // Ensure video pipeline is running
+        // Register before SDP negotiation. A browser retry can coincide with
+        // the idle deadline, and H.264 profile detection itself needs frames.
         let pipeline = self.ensure_video_pipeline().await?;
+        let (pipeline, receiver) = match pipeline.subscribe_running() {
+            Some(receiver) => (pipeline, receiver),
+            None => {
+                let pipeline = self.ensure_video_pipeline().await?;
+                let receiver = pipeline.subscribe_running().ok_or_else(|| {
+                    AppError::VideoError("Video capture stopped during session setup".into())
+                })?;
+                (pipeline, receiver)
+            }
+        };
 
         // Create session config
         let config = self.config.read().await;
@@ -1128,7 +1141,7 @@ impl WebRtcStreamer {
         let request_keyframe =
             Self::make_keyframe_callback(pipeline_for_callback, session_id_for_callback);
         session
-            .start_from_video_pipeline(pipeline.subscribe(), request_keyframe)
+            .start_from_video_pipeline(receiver, request_keyframe)
             .await;
 
         // Start audio if enabled
@@ -1140,11 +1153,30 @@ impl WebRtcStreamer {
             }
         }
 
-        // Store session
+        let mut state = session.state_watch();
         self.sessions
             .write()
             .await
             .insert(session_id.clone(), session);
+
+        // A closed tab may never send the HTTP close request. Release its
+        // peer and RTP history on terminal states. A transient ICE disconnect
+        // must not evict a peer. Do not keep the streamer alive while waiting.
+        let owner = self.self_weak();
+        let id = session_id.clone();
+        tokio::spawn(async move {
+            let ended = state
+                .wait_for(|s| matches!(s, ConnectionState::Closed | ConnectionState::Failed))
+                .await
+                .is_ok();
+            if ended {
+                if let Some(streamer) = owner.upgrade() {
+                    if let Err(error) = streamer.close_session(&id).await {
+                        warn!("Closing terminated WebRTC session: {}", error);
+                    }
+                }
+            }
+        });
 
         info!(
             "Session created: {} (codec={:?}, audio={}, {} total)",
@@ -1181,13 +1213,12 @@ impl WebRtcStreamer {
     pub async fn close_session(&self, session_id: &str) -> Result<()> {
         let session = self.sessions.write().await.remove(session_id);
 
-        if let Some(session) = session {
-            session.close().await?;
-        }
-
+        let Some(session) = session else {
+            return Ok(());
+        };
+        let result = session.close().await;
         self.stop_pipeline_if_idle("After close_session").await;
-
-        Ok(())
+        result
     }
 
     /// Close all sessions
@@ -1360,6 +1391,17 @@ impl crate::video::traits::VideoOutput for WebRtcStreamer {
             .await;
     }
 
+    async fn matches_capture_source(&self, device: &VideoDeviceInfo, format: PixelFormat) -> bool {
+        let config = self.config.read().await;
+        config.input_format == format
+            && self.capture_device.read().await.as_ref().is_some_and(|capture| {
+                capture.device_path == device.path
+                    && capture.control_mode == device.control_mode
+                    && capture.subdev_path == device.subdev_path
+                    && capture.bridge_kind == device.bridge_kind
+            })
+    }
+
     async fn current_video_codec(&self) -> VideoCodecType {
         self.current_video_codec().await
     }
@@ -1467,6 +1509,53 @@ mod tests {
         let streamer = WebRtcStreamer::new();
         let codecs = streamer.supported_video_codecs();
         assert!(codecs.contains(&VideoCodecType::H264));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn idle_hdmi_source_survives_saved_geometry_mismatch() {
+        use crate::video::device::VideoInputStatus;
+        use crate::video::traits::VideoOutput;
+
+        let format = PixelFormat::Nv12;
+        let streamer = WebRtcStreamer::with_config(WebRtcStreamerConfig {
+            input_format: format,
+            ..Default::default()
+        });
+        let mut device = VideoDeviceInfo {
+            path: "/dev/video0".into(),
+            name: "test".into(),
+            driver: "test".into(),
+            bus_info: "test".into(),
+            card: "test".into(),
+            formats: Vec::new(),
+            capabilities: Default::default(),
+            is_capture_card: true,
+            priority: 0,
+            has_signal: true,
+            control_mode: VideoControlMode::SourceFollowing,
+            input_status: VideoInputStatus::locked(format, 1920, 1080, 60.0),
+            subdev_path: Some("/dev/v4l-subdev0".into()),
+            bridge_kind: Some("lt6911".into()),
+        };
+        assert!(!streamer.matches_capture_source(&device, format).await);
+        streamer
+            .set_capture_device(device.path.clone(), 80, Some(device.clone()))
+            .await;
+        let uhd = Resolution { width: 3840, height: 2160 };
+        streamer.sync_video_input_from_negotiated(uhd, format, 30).await;
+        assert!(streamer.get_pipeline_config().await.is_none());
+        assert!(streamer.matches_capture_source(&device, format).await);
+        assert_eq!(streamer.current_video_geometry().await, (uhd, format, 30));
+        assert!(!streamer.matches_capture_source(&device, PixelFormat::Yuyv).await);
+        device.path = "/dev/video1".into();
+        assert!(!streamer.matches_capture_source(&device, format).await);
+        device.path = "/dev/video0".into();
+        device.subdev_path = None;
+        assert!(!streamer.matches_capture_source(&device, format).await);
+        device.subdev_path = Some("/dev/v4l-subdev0".into());
+        device.control_mode = VideoControlMode::Configurable;
+        assert!(!streamer.matches_capture_source(&device, format).await);
     }
 
     #[test]
