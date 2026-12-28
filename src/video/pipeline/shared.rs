@@ -166,6 +166,36 @@ use crate::video::signal::SignalStatus;
 const MIN_CAPTURE_FRAME_SIZE: usize = 128;
 const OUTPUT_BACKPRESSURE_GRACE_NS: u64 = 10_000_000;
 
+/// Select the low-latency Cedar output used for the known LT6911C EDID modes.
+///
+/// The source timing remains unchanged.  Only the two larger modes that are
+/// present in the J2 EDID are reduced to the 1080p stream used by the KVM
+/// viewer.  Keeping this decision here lets the capture path discover the
+/// actual HDMI timing before asking VIN to allocate scaled DMA-BUFs.  Smaller
+/// or unknown timings stay native for compatibility.
+#[cfg(all(target_os = "linux", feature = "rkmpp"))]
+fn automatic_lt6911_output(
+    config: &SharedVideoPipelineConfig,
+    bridge: &BridgeContext,
+    input: Resolution,
+) -> Option<Resolution> {
+    if config.output_resolution.is_some()
+        || config.output_codec != VideoEncoderType::H264
+        || config.input_format != PixelFormat::Nv12
+        || bridge.kind != Some(CsiBridgeKind::Lt6911)
+        || !dmabuf::eligible(config)
+        || dmabuf::selected_backend(config) != Some(EncoderBackend::Cedar)
+    {
+        return None;
+    }
+
+    matches!(
+        (input.width, input.height),
+        (3840, 2160) | (2560, 1440)
+    )
+    .then_some(Resolution::HD1080)
+}
+
 /* LT6911C's detector deliberately waits 120 ms after STREAMOFF before it
  * touches the host-I2C window again. Keep the restart delay just above that
  * guard so a mode change can be renegotiated without the one-second delay
@@ -1241,6 +1271,21 @@ impl SharedVideoPipeline {
                             previous.2,
                         );
                 }
+
+                #[cfg(all(target_os = "linux", feature = "rkmpp"))]
+                if let Some(output) = automatic_lt6911_output(
+                    &config,
+                    &bridge_ctx_probe,
+                    negotiated_res,
+                ) {
+                    info!(
+                        "LT6911C {} input: selecting automatic {} Cedar/VIPP output for low latency",
+                        negotiated_res,
+                        output
+                    );
+                    config.output_resolution = Some(output);
+                    bridge_ctx_probe.vipp_output = Some(output);
+                }
                 *self.config.write().await = config.clone();
                 Some(s)
             }
@@ -1280,6 +1325,26 @@ impl SharedVideoPipeline {
                     buffer_count,
                     bridge_ctx_probe,
                 );
+            }
+            // An automatic target is selected after the native pre-probe.  It
+            // therefore needs one controlled reopen so VIN allocates the
+            // smaller DMA-BUF instead of passing a full frame to Cedar.
+            if let Some(target) = bridge_ctx_probe.vipp_output {
+                if preopened
+                    .as_ref()
+                    .is_some_and(|stream| stream.resolution() != target)
+                {
+                    drop(preopened.take());
+                    tokio::time::sleep(source_following_restart_delay(&bridge_ctx_probe)).await;
+                    return dmabuf::start(
+                        self.clone(),
+                        None,
+                        config,
+                        device_path,
+                        buffer_count,
+                        bridge_ctx_probe,
+                    );
+                }
             }
             if let Some(stream) = preopened.as_ref().filter(|s| s.supports_rkmpp_dmabuf()) {
                 match dmabuf::prepare(stream, &config) {

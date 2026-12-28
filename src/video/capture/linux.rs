@@ -163,9 +163,11 @@ fn vipp_target(input: Resolution, output: Option<Resolution>) -> Option<Resoluti
     let out = output?;
     match (input.width, input.height, out.width, out.height) {
         (3840, 2160, 1920, 1080)
+        | (3840, 2160, 2560, 1440)
         | (3840, 2160, 1280, 720)
         | (3840, 2160, 960, 540)
         | (3840, 2160, 640, 360)
+        | (2560, 1440, 1920, 1080)
         | (2560, 1440, 1280, 720)
         | (2560, 1440, 640, 360)
         | (1920, 1080, 1280, 720)
@@ -1480,16 +1482,20 @@ mod tests {
     use crate::video::format::PixelFormat;
 
     #[test]
-    fn vipp_keeps_native_and_unverified_sizes_on_the_original_path() {
+    fn vipp_scales_only_verified_edid_sizes() {
         use super::{vipp_target, Resolution};
         let uhd = Resolution::new(3840, 2160);
         let qhd = Resolution::new(2560, 1440);
         let hd = Resolution::new(1280, 720);
         assert_eq!(vipp_target(uhd, None), None);
         assert_eq!(vipp_target(uhd, Some(uhd)), None);
-        assert_eq!(vipp_target(uhd, Some(qhd)), None);
+        assert_eq!(vipp_target(uhd, Some(qhd)), Some(qhd));
         assert_eq!(vipp_target(Resolution::new(2560, 1600), Some(hd)), None);
         assert_eq!(vipp_target(qhd, Some(hd)), Some(hd));
+        assert_eq!(
+            vipp_target(qhd, Some(Resolution::new(1920, 1080))),
+            Some(Resolution::new(1920, 1080))
+        );
         assert_eq!(vipp_target(qhd, Some(Resolution::new(960, 540))), None);
         let fhd = Resolution::new(1920, 1080);
         assert_eq!(vipp_target(fhd, Some(fhd)), None);

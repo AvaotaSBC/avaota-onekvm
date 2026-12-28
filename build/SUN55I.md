@@ -57,6 +57,10 @@ encoded output resolution can reduce bandwidth and decode time without
 changing the source desktop. After a timing change the capture worker
 renegotiates the frame rate and colour information with VIN.
 
+With the default output setting, the known LT6911C J2 2560×1440 and
+3840×2160 EDID modes automatically use a 1920×1080 VIN/Cedar output for
+interactive latency. 1080p, 720p, 2560×1600 and other timings stay native.
+
 For H.264 on the A1, VIN can scale UHD to 1080p, 720p, 540p or 360p,
 1440p to 720p or 360p, and 1080p to 720p, 540p or 360p before exporting
 NV12 DMA-BUFs to Cedar. Native output keeps the full frame. Other sizes
