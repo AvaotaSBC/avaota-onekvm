@@ -52,14 +52,10 @@ panel primaries unspecified because the M1 HDMI output clipped mixed
 colours when the bridge advertised an sRGB panel. This change applies to
 the known J2 profiles only. One-KVM applies no global colour correction.
 
-The HDMI input mode and Cedar output size are independent. The console's
-encoded output resolution can reduce bandwidth and decode time without
-changing the source desktop. After a timing change the capture worker
-renegotiates the frame rate and colour information with VIN.
-
-With the default output setting, the known LT6911C J2 2560×1440 and
-3840×2160 EDID modes automatically use a 1920×1080 VIN/Cedar output for
-interactive latency. 1080p, 720p, 2560×1600 and other timings stay native.
+By default VIN, Cedar and WebRTC keep the native HDMI resolution, including
+1440p, 1600p and UHD. Only an explicit smaller output setting enables scaling.
+If a new input is smaller than the saved output, Cedar uses the native size.
+The capture worker also renegotiates frame rate and colour information.
 
 For H.264 on the A1, VIN can scale UHD to 1080p, 720p, 540p or 360p,
 1440p to 720p or 360p, and 1080p to 720p, 540p or 360p before exporting

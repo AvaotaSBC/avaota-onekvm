@@ -166,36 +166,6 @@ use crate::video::signal::SignalStatus;
 const MIN_CAPTURE_FRAME_SIZE: usize = 128;
 const OUTPUT_BACKPRESSURE_GRACE_NS: u64 = 10_000_000;
 
-/// Select the low-latency Cedar output used for the known LT6911C EDID modes.
-///
-/// The source timing remains unchanged.  Only the two larger modes that are
-/// present in the J2 EDID are reduced to the 1080p stream used by the KVM
-/// viewer.  Keeping this decision here lets the capture path discover the
-/// actual HDMI timing before asking VIN to allocate scaled DMA-BUFs.  Smaller
-/// or unknown timings stay native for compatibility.
-#[cfg(all(target_os = "linux", feature = "rkmpp"))]
-fn automatic_lt6911_output(
-    config: &SharedVideoPipelineConfig,
-    bridge: &BridgeContext,
-    input: Resolution,
-) -> Option<Resolution> {
-    if config.output_resolution.is_some()
-        || config.output_codec != VideoEncoderType::H264
-        || config.input_format != PixelFormat::Nv12
-        || bridge.kind != Some(CsiBridgeKind::Lt6911)
-        || !dmabuf::eligible(config)
-        || dmabuf::selected_backend(config) != Some(EncoderBackend::Cedar)
-    {
-        return None;
-    }
-
-    matches!(
-        (input.width, input.height),
-        (3840, 2160) | (2560, 1440)
-    )
-    .then_some(Resolution::HD1080)
-}
-
 /* LT6911C's detector deliberately waits 120 ms after STREAMOFF before it
  * touches the host-I2C window again. Keep the restart delay just above that
  * guard so a mode change can be renegotiated without the one-second delay
@@ -453,6 +423,21 @@ impl Default for SharedVideoPipelineConfig {
 }
 
 impl SharedVideoPipelineConfig {
+    /// A saved output size can exceed the new HDMI mode after hotplug.
+    /// Both the Cedar DMA and copy paths must use the actual NV12 geometry.
+    pub(crate) fn encoded_resolution(&self, input: Resolution) -> Resolution {
+        self.output_resolution
+            .filter(|size| {
+                size.width >= 16
+                    && size.height >= 16
+                    && size.width <= input.width
+                    && size.height <= input.height
+                    && size.width % 2 == 0
+                    && size.height % 2 == 0
+            })
+            .unwrap_or(input)
+    }
+
     pub(super) fn cedar_codec(&self) -> crate::video::codec::cedar::CedarCodec {
         use crate::video::codec::cedar::CedarCodec;
 
@@ -631,6 +616,8 @@ pub struct SharedVideoPipeline {
     subscribers: ParkingRwLock<Vec<Arc<VideoSubscriber>>>,
     stats: ParkingMutex<SharedVideoPipelineStats>,
     frame_mailbox: FrameMailboxHandle,
+    #[cfg(all(target_os = "linux", feature = "rkmpp"))]
+    dma_worker: ParkingMutex<Option<std::thread::Thread>>,
     mjpeg_decoded_frames: AtomicU64,
     mjpeg_dropped_before_decode: AtomicU64,
     mjpeg_dropped_pending_capture: AtomicU64,
@@ -696,6 +683,8 @@ impl SharedVideoPipeline {
             subscribers: ParkingRwLock::new(Vec::new()),
             stats: ParkingMutex::new(SharedVideoPipelineStats::default()),
             frame_mailbox: Arc::new(ParkingMutex::new(None)),
+            #[cfg(all(target_os = "linux", feature = "rkmpp"))]
+            dma_worker: ParkingMutex::new(None),
             mjpeg_decoded_frames: AtomicU64::new(0),
             mjpeg_dropped_before_decode: AtomicU64::new(0),
             mjpeg_dropped_pending_capture: AtomicU64::new(0),
@@ -791,7 +780,15 @@ impl SharedVideoPipeline {
         if let Some(mailbox) = self.frame_mailbox.lock().as_ref() {
             mailbox.notify();
         }
+        self.wake_dma_worker();
         EncodedVideoFrameReceiver::new(rx, self.frame_mailbox.clone(), self.delivery_stats.clone())
+    }
+
+    fn wake_dma_worker(&self) {
+        #[cfg(all(target_os = "linux", feature = "rkmpp"))]
+        if let Some(worker) = self.dma_worker.lock().as_ref() {
+            worker.unpark();
+        }
     }
 
     /// Get subscriber count
@@ -1271,21 +1268,6 @@ impl SharedVideoPipeline {
                             previous.2,
                         );
                 }
-
-                #[cfg(all(target_os = "linux", feature = "rkmpp"))]
-                if let Some(output) = automatic_lt6911_output(
-                    &config,
-                    &bridge_ctx_probe,
-                    negotiated_res,
-                ) {
-                    info!(
-                        "LT6911C {} input: selecting automatic {} Cedar/VIPP output for low latency",
-                        negotiated_res,
-                        output
-                    );
-                    config.output_resolution = Some(output);
-                    bridge_ctx_probe.vipp_output = Some(output);
-                }
                 *self.config.write().await = config.clone();
                 Some(s)
             }
@@ -1325,26 +1307,6 @@ impl SharedVideoPipeline {
                     buffer_count,
                     bridge_ctx_probe,
                 );
-            }
-            // An automatic target is selected after the native pre-probe.  It
-            // therefore needs one controlled reopen so VIN allocates the
-            // smaller DMA-BUF instead of passing a full frame to Cedar.
-            if let Some(target) = bridge_ctx_probe.vipp_output {
-                if preopened
-                    .as_ref()
-                    .is_some_and(|stream| stream.resolution() != target)
-                {
-                    drop(preopened.take());
-                    tokio::time::sleep(source_following_restart_delay(&bridge_ctx_probe)).await;
-                    return dmabuf::start(
-                        self.clone(),
-                        None,
-                        config,
-                        device_path,
-                        buffer_count,
-                        bridge_ctx_probe,
-                    );
-                }
             }
             if let Some(stream) = preopened.as_ref().filter(|s| s.supports_rkmpp_dmabuf()) {
                 match dmabuf::prepare(stream, &config) {
@@ -2269,6 +2231,7 @@ impl SharedVideoPipeline {
     /// Stop the pipeline (non-blocking, does not wait for capture thread to exit)
     pub fn stop(&self) {
         let was_running = self.running_flag.swap(false, Ordering::AcqRel);
+        self.wake_dma_worker();
         if let Some(frame_mailbox) = self.frame_mailbox.lock().as_ref() {
             frame_mailbox.close();
         }
@@ -2551,6 +2514,22 @@ mod tests {
     use super::*;
     use crate::video::capture::BridgeContext;
     use crate::video::codec::BitratePreset;
+
+    #[test]
+    fn cedar_preserves_native_modes_and_ignores_oversized_saved_output() {
+        let mut config = SharedVideoPipelineConfig::default();
+        let qhd = Resolution::new(2560, 1440);
+        let uhd = Resolution::new(3840, 2160);
+        for input in [Resolution::HD720, Resolution::HD1080, qhd, Resolution::new(2560, 1600), uhd] {
+            assert_eq!(config.encoded_resolution(input), input);
+        }
+        config.output_resolution = Some(Resolution::HD1080);
+        assert_eq!(config.encoded_resolution(qhd), Resolution::HD1080);
+        assert_eq!(config.encoded_resolution(Resolution::HD720), Resolution::HD720);
+        assert_eq!(config.encoded_resolution(uhd), Resolution::HD1080);
+        config.output_resolution = Some(Resolution::new(1919, 1079));
+        assert_eq!(config.encoded_resolution(uhd), uhd);
+    }
 
     #[test]
     fn lt6911_reopens_after_kernel_guard_without_one_second_penalty() {

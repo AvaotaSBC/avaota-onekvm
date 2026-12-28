@@ -1097,19 +1097,13 @@ impl WebRtcStreamer {
             }
         };
 
-        // Create session config.  The capture pipeline may have selected an
-        // automatic 1080p Cedar/VIPP output after probing the live LT6911C
-        // timing, so use its effective geometry for SDP instead of the
-        // persisted source geometry.
-        let config = self.config.read().await;
+        // VIN may have negotiated a different HDMI mode during startup.
         let pipeline_config = pipeline.config().await;
-        let output_resolution = pipeline_config
-            .output_resolution
-            .or_else(|| cedar_output_resolution(&config, codec));
+        let config = self.config.read().await;
         let session_config = UniversalSessionConfig {
             webrtc: config.webrtc.clone(),
             codec: Self::codec_type_to_encoder_type(codec),
-            resolution: output_resolution.unwrap_or(pipeline_config.resolution),
+            resolution: pipeline_config.encoded_resolution(pipeline_config.resolution),
             input_format: pipeline_config.input_format,
             bitrate_preset: config.bitrate_preset,
             fps: pipeline_config.fps,

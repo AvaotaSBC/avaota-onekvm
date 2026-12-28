@@ -79,12 +79,13 @@ pub(super) fn prepare(
         .export_dmabufs()
         .map_err(|e| AppError::VideoError(e.to_string()))?;
     if selected_backend(config) == Some(EncoderBackend::Cedar) {
+        let output = config.encoded_resolution(stream.resolution());
         return CedarDma::new(
             config.cedar_codec(),
             stream.resolution().width,
             stream.resolution().height,
-            config.output_resolution.unwrap_or(config.resolution).width,
-            config.output_resolution.unwrap_or(config.resolution).height,
+            output.width,
+            output.height,
             stream.stride(),
             config.fps,
             config.bitrate_kbps(),
@@ -196,6 +197,7 @@ fn vipp_retries_after_refresh_change_and_successful_native_recovery() {
 struct Completion(Arc<SharedVideoPipeline>);
 impl Drop for Completion {
     fn drop(&mut self) {
+        self.0.dma_worker.lock().take();
         self.0.running_flag.store(false, Ordering::Release);
         self.0.clear_cmd_tx();
         let _ = self.0.encoder_done.send(true);
@@ -237,6 +239,7 @@ pub(super) fn start(
         .name("rkmpp-dmabuf".into())
         .spawn(move || {
             let _completion = Completion(worker.clone());
+            *worker.dma_worker.lock() = Some(std::thread::current());
             if let Err(error) = run(&worker, active, config, device, buffer_count, bridge, rx) {
                 error!("DMA worker failed: {}", error);
             }
@@ -286,7 +289,9 @@ fn run(
             {
                 break;
             }
-            std::thread::sleep(Duration::from_millis(50));
+            // subscribe() and stop() wake the worker immediately. An unpark
+            // before this call leaves a token, closing the check/park race.
+            std::thread::park_timeout(Duration::from_millis(50));
             continue;
         }
         idle_since = None;

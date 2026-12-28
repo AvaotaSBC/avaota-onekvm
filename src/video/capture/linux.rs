@@ -16,7 +16,7 @@ use v4l2r::bindings::{
     V4L2_DV_BT_656_1120,
 };
 use v4l2r::ioctl::{
-    self, Capabilities, Capability as V4l2rCapability, EventType, IntoErrno, MemoryConsistency,
+    self, Capabilities, Capability as V4l2rCapability, EventType, MemoryConsistency,
     PlaneMapping, QBufPlane, QBuffer, QueryBuffer, QueryDvTimingsError, SubscribeEventFlags,
     V4l2Buffer,
 };
@@ -163,11 +163,9 @@ fn vipp_target(input: Resolution, output: Option<Resolution>) -> Option<Resoluti
     let out = output?;
     match (input.width, input.height, out.width, out.height) {
         (3840, 2160, 1920, 1080)
-        | (3840, 2160, 2560, 1440)
         | (3840, 2160, 1280, 720)
         | (3840, 2160, 960, 540)
         | (3840, 2160, 640, 360)
-        | (2560, 1440, 1920, 1080)
         | (2560, 1440, 1280, 720)
         | (2560, 1440, 640, 360)
         | (1920, 1080, 1280, 720)
@@ -697,11 +695,11 @@ impl CaptureStream {
 
         let dqbuf: V4l2Buffer =
             ioctl::dqbuf(&self.fd, self.queue, MemoryType::Mmap).map_err(|error| {
-                let message = error.to_string();
-                let error = if error.into_errno() == Errno::EAGAIN as i32 {
-                    io::Error::from(io::ErrorKind::WouldBlock)
-                } else {
-                    io::Error::other(format!("dqbuf failed: {}", message))
+                let error = match error {
+                    ioctl::IoctlConvertError::IoctlError(ioctl::DqBufIoctlError::NotReady) => {
+                        io::Error::from(io::ErrorKind::WouldBlock)
+                    }
+                    other => io::Error::other(format!("dqbuf failed: {other}")),
                 };
                 CaptureReadError::Io(error)
             })?;
@@ -725,14 +723,12 @@ impl CaptureStream {
         for _ in 1..self.mappings.len() {
             let next: V4l2Buffer = match ioctl::dqbuf(&self.fd, self.queue, MemoryType::Mmap) {
                 Ok(next) => next,
+                // Normal end of the drain on almost every LT6911 frame.
+                Err(ioctl::IoctlConvertError::IoctlError(ioctl::DqBufIoctlError::NotReady)) => break,
                 Err(error) => {
-                    let message = error.to_string();
-                    if error.into_errno() == Errno::EAGAIN as i32 {
-                        break;
-                    }
                     let _ = self.queue_buffer(buffer.as_v4l2_buffer().index);
                     return Err(CaptureReadError::Io(io::Error::other(format!(
-                        "latest frame dqbuf failed: {message}"
+                        "latest frame dqbuf failed: {error}"
                     ))));
                 }
             };
@@ -785,29 +781,7 @@ impl CaptureStream {
         &mut self,
         consume: impl FnOnce(usize, usize, Option<OwnedFd>) -> T,
     ) -> std::result::Result<(CaptureMeta, T), CaptureReadError> {
-        let mut buffer = self.dequeue_buffer()?;
-        // Keep the newest raw frame when encoding lags the source. Encoded
-        // H.264 frames are never skipped here; only unencoded VIN buffers.
-        if self.bridge_kind == Some(CsiBridgeKind::Lt6911) {
-            for _ in 1..self.mappings.len() {
-                let next: V4l2Buffer = match ioctl::dqbuf(&self.fd, self.queue, MemoryType::Mmap) {
-                    Ok(next) => next,
-                    Err(error) => {
-                        let message = error.to_string();
-                        if error.into_errno() == Errno::EAGAIN as i32 {
-                            break;
-                        }
-                        let _ = self.queue_buffer(buffer.as_v4l2_buffer().index);
-                        return Err(io::Error::other(format!("latest frame dqbuf failed: {message}")).into());
-                    }
-                };
-                if let Err(error) = self.queue_buffer(buffer.as_v4l2_buffer().index) {
-                    let _ = self.queue_buffer(next.as_v4l2_buffer().index);
-                    return Err(io::Error::other(error.to_string()).into());
-                }
-                buffer = next;
-            }
-        }
+        let buffer = self.dequeue_latest_buffer()?;
         let index = buffer.as_v4l2_buffer().index as usize;
         let sequence = buffer.as_v4l2_buffer().sequence as u64;
         if index >= self.mappings.len() {
@@ -1482,20 +1456,16 @@ mod tests {
     use crate::video::format::PixelFormat;
 
     #[test]
-    fn vipp_scales_only_verified_edid_sizes() {
+    fn vipp_keeps_native_and_unverified_sizes_on_the_original_path() {
         use super::{vipp_target, Resolution};
         let uhd = Resolution::new(3840, 2160);
         let qhd = Resolution::new(2560, 1440);
         let hd = Resolution::new(1280, 720);
         assert_eq!(vipp_target(uhd, None), None);
         assert_eq!(vipp_target(uhd, Some(uhd)), None);
-        assert_eq!(vipp_target(uhd, Some(qhd)), Some(qhd));
+        assert_eq!(vipp_target(uhd, Some(qhd)), None);
         assert_eq!(vipp_target(Resolution::new(2560, 1600), Some(hd)), None);
         assert_eq!(vipp_target(qhd, Some(hd)), Some(hd));
-        assert_eq!(
-            vipp_target(qhd, Some(Resolution::new(1920, 1080))),
-            Some(Resolution::new(1920, 1080))
-        );
         assert_eq!(vipp_target(qhd, Some(Resolution::new(960, 540))), None);
         let fhd = Resolution::new(1920, 1080);
         assert_eq!(vipp_target(fhd, Some(fhd)), None);

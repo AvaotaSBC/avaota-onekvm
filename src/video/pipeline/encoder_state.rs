@@ -139,19 +139,20 @@ fn create_h264_encoder(
     codec_name: &str,
 ) -> Result<Box<dyn VideoEncoderTrait + Send>> {
     if codec_name == "h264_cedar" {
+        let output = config.encoded_resolution(config.resolution);
         let encoder = CedarH264::new_scaled_codec(
             config.cedar_codec(),
             config.resolution.width,
             config.resolution.height,
-            config.resolution.width,
-            config.resolution.height,
+            output.width,
+            output.height,
             config.fps,
             config.bitrate_kbps(),
             config.gop_size(),
         )?;
         info!(
             "Created H264 Cedar encoder at {}x{}",
-            config.resolution.width, config.resolution.height
+            output.width, output.height
         );
         return Ok(Box::new(CedarEncoderWrapper(encoder)));
     }
